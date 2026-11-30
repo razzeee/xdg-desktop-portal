@@ -29,6 +29,7 @@ struct _ModelSession
   char *use_case;
   char *daemon_id;
   char *parent_window;
+  gboolean image_input_enabled;
   DexLimiter *inference_slot;
   gboolean synthesizing;
   DexFuture *cancelling;
@@ -1291,6 +1292,19 @@ model_request_set_media_paths (ModelRequest *request, JsonObject *args, GPtrArra
 }
 
 static gboolean
+claim_media_slot (unsigned *pool, GError **error)
+{
+  if (*pool >= 16)
+    {
+      g_dbus_error_set_dbus_error (error, "aileron.Inference.ModelUnavailable",
+                                   "Too many outstanding media requests", NULL);
+      return FALSE;
+    }
+  (*pool)++;
+  return TRUE;
+}
+
+static gboolean
 enable_image_input (ModelRequest *request, ModelSession *session, JsonObject *generation, GError **error)
 {
   g_autoptr(JsonObject) args = NULL;
@@ -1312,14 +1326,15 @@ void
 model_request_run (ModelRequest *request, ModelSession *session, const char *method, JsonObject *args)
 {
   static DexLimiter *background;
-  static unsigned active_prewarm, media_calls;
+  static unsigned active_prewarm, media_calls, pending_image_calls;
   DexLimiter *workers = data_workers ();
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) results = NULL;
   gboolean synth = g_str_equal (method, "StreamSynthesize");
   gboolean measuring = g_str_equal (method, "MeasureRequest");
   gboolean prewarming = g_str_equal (method, "Prewarm");
-  gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE, media_claimed = FALSE;
+  gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE;
+  unsigned *media_slot = NULL;
   DexFuture *closed = DEX_FUTURE (request->closed);
   JsonNode *options = json_object_get_member (args, "options");
 
@@ -1328,14 +1343,12 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
    * Bound those socket/descriptor lifetimes independently of inference. */
   if (request->has_media)
     {
-      if (media_calls >= 16)
-        {
-          g_dbus_error_set_dbus_error (&error, "aileron.Inference.ModelUnavailable",
-                                       "Too many outstanding media requests", NULL);
-          goto out;
-        }
-      media_calls++;
-      media_claimed = TRUE;
+      unsigned *pool = &media_calls;
+      if (json_object_has_member (args, "media_paths") && !session->image_input_enabled)
+        pool = &pending_image_calls;
+      if (!claim_media_slot (pool, &error))
+        goto out;
+      media_slot = pool;
     }
   if (synth)
     {
@@ -1379,6 +1392,14 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         enabled = enable_image_input (request, session, args, &error);
       if (!enabled)
         goto out;
+      session->image_input_enabled = TRUE;
+      if (media_slot == &pending_image_calls)
+        {
+          if (!claim_media_slot (&media_calls, &error))
+            goto out;
+          pending_image_calls--;
+          media_slot = &media_calls;
+        }
     }
   if (options && g_str_equal (json_object_get_string_member_with_default (
              json_node_get_object (options), "execution_mode", ""), "background"))
@@ -1437,8 +1458,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
 
 out:
   release_worker_slots (request);
-  if (media_claimed)
-    media_calls--;
+  if (media_slot)
+    (*media_slot)--;
   if (prewarm_claimed)
     active_prewarm--;
   if (synthesis_claimed)

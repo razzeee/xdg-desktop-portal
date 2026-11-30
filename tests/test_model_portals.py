@@ -867,13 +867,14 @@ class TestModelPortals:
         marker = tmp_path / "prompt-open"
         dialog = xdp_bin_path / "zenity"
         dialog.write_text(
-            f'#!/bin/sh\nif mkdir "{marker}"; then exec sleep 30; fi\necho Allow\n'
+            f'#!/bin/sh\nif [ ! -e "{marker}" ]; then : > "{marker}"; exec /bin/sleep 30; fi\necho Allow\n'
         )
         dialog.chmod(0o755)
         interface = xdp.get_portal_iface(dbus_con, LANGUAGE)
         owner = xdp.Request(dbus_con, interface)
         interface.CreateSession("", "language.summarize", "", {"handle_token": owner.handle_token})
-        xdp.wait_for(marker.exists)
+        xdp.wait_for(lambda: marker.exists() or owner.response is not None)
+        assert marker.exists()
         with _close_when(owner, lambda: len(daemon.calls["CreateSession"]) == 2):
             _, waiter, _, _ = _create_session(dbus_con, LANGUAGE, "language.translate")
         assert len(daemon.calls["SetAppPermission"]) == 1
