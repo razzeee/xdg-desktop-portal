@@ -65,7 +65,6 @@ portal_impl_sources = files(
   'org.freedesktop.impl.portal.GlobalShortcuts.xml',
   'org.freedesktop.impl.portal.Inhibit.xml',
   'org.freedesktop.impl.portal.InputCapture.xml',
-  'org.freedesktop.impl.portal.Language.xml',
   'org.freedesktop.impl.portal.Lockdown.xml',
   'org.freedesktop.impl.portal.Notification.xml',
   'org.freedesktop.impl.portal.PermissionStore.xml',
@@ -77,9 +76,7 @@ portal_impl_sources = files(
   'org.freedesktop.impl.portal.Secret.xml',
   'org.freedesktop.impl.portal.Session.xml',
   'org.freedesktop.impl.portal.Settings.xml',
-  'org.freedesktop.impl.portal.SpokenLanguage.xml',
   'org.freedesktop.impl.portal.Usb.xml',
-  'org.freedesktop.impl.portal.Vision.xml',
   'org.freedesktop.impl.portal.Wallpaper.xml',
 )
 

@@ -10,11 +10,10 @@
 #include <gio/gunixfdlist.h>
 
 #include "model-session.h"
+#include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
 #include "xdp-dbus.h"
-#include "xdp-impl-dbus.h"
-#include "xdp-portal-config.h"
 #include "xdp-utils.h"
 
 typedef struct _Language Language;
@@ -25,7 +24,6 @@ struct _Language
   XdpDbusLanguageSkeleton parent_instance;
 
   XdpContext *context;
-  XdpDbusImplLanguage *impl;
   XdpSessionDexStore *sessions;
 };
 
@@ -70,145 +68,12 @@ static const char * const language_embed_use_cases[] = {
   NULL,
 };
 
-static void
-forward_token_received (XdpDbusImplLanguage *impl G_GNUC_UNUSED,
-                        const char          *request_handle,
-                        const char          *session_handle,
-                        const char          *token,
-                        gboolean             done,
-                        ModelRequest        *request)
-{
-  if (!model_request_matches (request, request_handle, session_handle))
-    return;
-
-  model_request_emit_signal (request,
-                             "TokenReceived",
-                             g_variant_new ("(oosb)",
-                                            request_handle,
-                                            session_handle,
-                                            token,
-                                            done));
-
-  if (done)
-    model_request_mark_terminal (request);
-}
-
-static void
-forward_reasoning_received (XdpDbusImplLanguage *impl G_GNUC_UNUSED,
-                             const char          *request_handle,
-                             const char          *session_handle,
-                             const char          *text,
-                             ModelRequest        *request)
-{
-  if (!model_request_matches (request, request_handle, session_handle))
-    return;
-  model_request_emit_signal (request, "ReasoningReceived",
-                              g_variant_new ("(oos)", request_handle, session_handle, text));
-}
-
-static void
-forward_generation_completed (XdpDbusImplLanguage *impl G_GNUC_UNUSED,
-                               const char          *request_handle,
-                               const char          *session_handle,
-                               GVariant            *metadata,
-                               ModelRequest        *request)
-{
-  model_request_set_results (request, request_handle, session_handle, metadata);
-}
-
-static void
-connect_generation_signals (ModelRequest *request,
-                             GVariant     *options)
-{
-  gboolean include_reasoning = FALSE;
-
-  model_request_expect_results (request);
-  model_request_connect_signal (request, "generation-completed",
-                                 G_CALLBACK (forward_generation_completed));
-  g_variant_lookup (options, "include_reasoning", "b", &include_reasoning);
-  if (include_reasoning)
-    model_request_connect_signal (request, "reasoning-received",
-                                   G_CALLBACK (forward_reasoning_received));
-}
-
-static void
-forward_guided_snapshot_received (XdpDbusImplLanguage *impl G_GNUC_UNUSED,
-                                  const char          *request_handle,
-                                  const char          *session_handle,
-                                  const char          *snapshot_json,
-                                  gboolean             done,
-                                  ModelRequest        *request)
-{
-  if (!model_request_matches (request, request_handle, session_handle))
-    return;
-
-  model_request_emit_signal (request,
-                             "GuidedSnapshotReceived",
-                             g_variant_new ("(oosb)",
-                                            request_handle,
-                                            session_handle,
-                                            snapshot_json,
-                                            done));
-
-  if (done)
-    model_request_mark_terminal (request);
-}
-
-static void
-forward_guided_tool_calls_received (XdpDbusImplLanguage *impl G_GNUC_UNUSED,
-                                    const char          *request_handle,
-                                    const char          *session_handle,
-                                    GVariant            *tool_calls,
-                                    gboolean             done,
-                                    ModelRequest        *request)
-{
-  if (!model_request_matches (request, request_handle, session_handle))
-    return;
-
-  model_request_emit_signal (request,
-                             "GuidedToolCallsReceived",
-                             g_variant_new ("(oo@a(sss)b)",
-                                            request_handle,
-                                            session_handle,
-                                            tool_calls,
-                                            done));
-
-  if (done)
-    model_request_mark_terminal (request);
-}
-
-static void
-forward_embedding_received (XdpDbusImplLanguage *impl G_GNUC_UNUSED,
-                            const char          *request_handle,
-                            const char          *session_handle,
-                            GVariant            *embedding,
-                            const char          *embedding_pipeline_id,
-                            gboolean             done,
-                            ModelRequest        *request)
-{
-  if (!model_request_matches (request, request_handle, session_handle))
-    return;
-
-  model_request_emit_signal (request,
-                             "EmbeddingReceived",
-                             g_variant_new ("(oo@adsb)",
-                                            request_handle,
-                                            session_handle,
-                                            embedding,
-                                            embedding_pipeline_id,
-                                            done));
-
-  if (done)
-    model_request_mark_terminal (request);
-}
-
 static gboolean
 handle_language_get_use_case_availability (XdpDbusLanguage       *object,
                                            GDBusMethodInvocation *invocation,
                                            const char            *arg_use_case,
                                            GVariant              *arg_options)
 {
-  Language *language = (Language *) object;
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
   g_autoptr(GVariant) availability = NULL;
   g_autoptr(GError) error = NULL;
@@ -231,8 +96,6 @@ handle_language_get_use_case_availability (XdpDbusLanguage       *object,
     }
 
   availability = model_get_use_case_availability (
-    G_DBUS_PROXY (language->impl),
-    LANGUAGE_DBUS_IMPL_IFACE,
     xdp_app_info_get_id (app_info),
     arg_use_case,
     &error);
@@ -263,7 +126,6 @@ handle_language_create_session (XdpDbusLanguage       *object,
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GError) error = NULL;
   XdpSessionDex *session_dex;
-  DexFuture *call_future;
 
   if (!model_validate_use_case_for_session (invocation,
                                             arg_use_case,
@@ -279,7 +141,6 @@ handle_language_create_session (XdpDbusLanguage       *object,
   session = model_session_create (language->context,
                                   app_info,
                                   G_DBUS_INTERFACE_SKELETON (language),
-                                  G_DBUS_PROXY (language->impl),
                                   arg_use_case,
                                   arg_options,
                                   &error);
@@ -293,7 +154,6 @@ handle_language_create_session (XdpDbusLanguage       *object,
   request = model_request_new (language->context,
                                app_info,
                                G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
                                session_dex,
                                arg_options,
                                &error);
@@ -303,19 +163,11 @@ handle_language_create_session (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  call_future = xdp_dbus_impl_language_call_create_session_future (
-    language->impl,
-    model_request_get_handle (request),
-    model_request_get_session_handle (request),
-    xdp_app_info_get_id (app_info),
-    arg_parent_window,
-    arg_use_case,
-    arg_instructions);
   xdp_dbus_language_complete_create_session (object,
                                              invocation,
                                              model_request_get_handle (request));
 
-  if (!model_request_await_call (request, call_future))
+  if (!model_session_open (session, request, arg_parent_window, arg_instructions))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
   if (model_request_emit_session_response (request, session_dex))
@@ -336,7 +188,6 @@ handle_language_prewarm (XdpDbusLanguage       *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions,
                                   invocation,
@@ -353,7 +204,6 @@ handle_language_prewarm (XdpDbusLanguage       *object,
   request = model_request_new (language->context,
                                app_info,
                                G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
                                model_session_get_session (session),
                                arg_options,
                                &error);
@@ -363,15 +213,11 @@ handle_language_prewarm (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  model_request_connect_loading (request);
-  call_future = xdp_dbus_impl_language_call_prewarm_future (
-    language->impl,
-    model_request_get_handle (request),
-    model_request_get_session_handle (request));
+  g_autoptr(JsonObject) args = json_object_new ();
   xdp_dbus_language_complete_prewarm (object,
                                       invocation,
                                       model_request_get_handle (request));
-  model_request_finish (request, call_future, FALSE);
+  model_request_run (request, session, "Prewarm", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -387,7 +233,6 @@ handle_language_get_reasoning_capabilities (XdpDbusLanguage       *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions, invocation, arg_session_handle);
   if (session == NULL)
@@ -402,20 +247,16 @@ handle_language_get_reasoning_capabilities (XdpDbusLanguage       *object,
     }
   request = model_request_new (language->context, app_info,
                                 G_DBUS_INTERFACE_SKELETON (language),
-                                G_DBUS_PROXY (language->impl),
                                 model_session_get_session (session), arg_options, &error);
   if (request == NULL)
     {
       g_dbus_method_invocation_return_gerror (invocation, error);
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
-  model_request_connect_loading (request);
-  connect_generation_signals (request, arg_options);
-  call_future = xdp_dbus_impl_language_call_get_reasoning_capabilities_future (
-    language->impl, model_request_get_handle (request), model_request_get_session_handle (request));
+  g_autoptr(JsonObject) args = json_object_new ();
   xdp_dbus_language_complete_get_reasoning_capabilities (object, invocation,
                                                         model_request_get_handle (request));
-  model_request_finish (request, call_future, TRUE);
+  model_request_run (request, session, "GetReasoningCapabilities", args);
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
 
@@ -436,54 +277,62 @@ handle_language_measure_request (XdpDbusLanguage       *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GVariant) options = NULL;
-  g_autoptr(GVariant) sealed_media_fds = NULL;
-  g_autoptr(GUnixFDList) sealed_fd_list = NULL;
   g_autoptr(GPtrArray) sealed_fds = NULL;
+  g_autoptr(JsonObject) args = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions, invocation, arg_session_handle);
   if (session == NULL)
     return G_DBUS_METHOD_INVOCATION_HANDLED;
   if (!model_session_ensure_use_case (invocation, session, "MeasureRequest",
-                                     language_generation_use_cases))
+                                      language_generation_use_cases))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
+
   if (!arg_guided && (g_variant_n_children (arg_fields) != 0 ||
-                     g_variant_n_children (arg_tools) != 0))
+                      g_variant_n_children (arg_tools) != 0))
     {
       g_dbus_method_invocation_return_error_literal (invocation, G_DBUS_ERROR,
-                                                     G_DBUS_ERROR_INVALID_ARGS,
-                                                     "fields and tools require guided=true");
+                                                      G_DBUS_ERROR_INVALID_ARGS,
+                                                      "fields and tools require guided=true");
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
+
   options = model_generation_options_from_vardict (arg_options, arg_guided, &error);
-  if (options == NULL ||
-      !model_seal_fds (arg_media_fds, fd_list, &sealed_media_fds,
-                       &sealed_fd_list, &sealed_fds, &error))
+  if (options == NULL)
     {
       g_dbus_method_invocation_return_gerror (invocation, error);
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
-  request = model_request_new (language->context, app_info,
-                               G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
-                               model_session_get_session (session), arg_options, &error);
+
+  sealed_fds = model_seal_fds (arg_media_fds, fd_list, &error);
+  if (sealed_fds == NULL)
+    {
+      g_dbus_method_invocation_return_gerror (invocation, error);
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
+
+  request = model_request_new (language->context,
+                                app_info,
+                                G_DBUS_INTERFACE_SKELETON (language),
+                                model_session_get_session (session),
+                                arg_options,
+                                &error);
   if (request == NULL)
     {
       g_dbus_method_invocation_return_gerror (invocation, error);
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
-  model_request_connect_loading (request);
-  connect_generation_signals (request, options);
-  call_future = xdp_dbus_impl_language_call_measure_request_future (
-    language->impl, model_request_get_handle (request),
-    model_request_get_session_handle (request), arg_input_json,
-    sealed_media_fds, arg_guided, arg_fields, arg_tools, options, sealed_fd_list);
-  model_request_take_sealed_fds (request, g_steal_pointer (&sealed_fds),
-                                 g_steal_pointer (&sealed_fd_list));
+
+  args = json_object_new ();
+  json_object_set_string_member (args, "input_json", arg_input_json);
+  json_object_set_boolean_member (args, "guided", arg_guided);
+  json_object_set_member (args, "options", json_gvariant_serialize (options));
+  model_request_set_media_paths (request, args, sealed_fds);
+  model_set_guided_arguments (args, arg_fields, arg_tools, NULL);
   xdp_dbus_language_complete_measure_request (object, invocation, NULL,
                                               model_request_get_handle (request));
-  model_request_finish (request, call_future, TRUE);
+  model_request_run (request, session, "MeasureRequest", args);
+
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
 
@@ -501,11 +350,8 @@ handle_language_stream_response (XdpDbusLanguage       *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GVariant) options = NULL;
-  g_autoptr(GVariant) sealed_media_fds = NULL;
-  g_autoptr(GUnixFDList) sealed_fd_list = NULL;
   g_autoptr(GPtrArray) sealed_fds = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions,
                                   invocation,
@@ -526,12 +372,8 @@ handle_language_stream_response (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  if (!model_seal_fds (arg_media_fds,
-                       fd_list,
-                       &sealed_media_fds,
-                       &sealed_fd_list,
-                       &sealed_fds,
-                       &error))
+  sealed_fds = model_seal_fds (arg_media_fds, fd_list, &error);
+  if (!sealed_fds)
     {
       g_dbus_method_invocation_return_gerror (invocation, error);
       return G_DBUS_METHOD_INVOCATION_HANDLED;
@@ -540,7 +382,6 @@ handle_language_stream_response (XdpDbusLanguage       *object,
   request = model_request_new (language->context,
                                app_info,
                                G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
                                model_session_get_session (session),
                                arg_options,
                                &error);
@@ -550,28 +391,16 @@ handle_language_stream_response (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  model_request_connect_loading (request);
-  model_request_connect_signal (request,
-                                "token-received",
-                                G_CALLBACK (forward_token_received));
-  connect_generation_signals (request, arg_options);
-  call_future = xdp_dbus_impl_language_call_stream_response_future (
-    language->impl,
-    model_request_get_handle (request),
-    model_request_get_session_handle (request),
-    arg_input_json,
-    sealed_media_fds,
-    options,
-    sealed_fd_list);
-  model_request_take_sealed_fds (request,
-                                  g_steal_pointer (&sealed_fds),
-                                  g_steal_pointer (&sealed_fd_list));
+  g_autoptr(JsonObject) args = json_object_new ();
+  json_object_set_member (args, "options", json_gvariant_serialize (options));
+  model_request_set_media_paths (request, args, sealed_fds);
+  json_object_set_string_member (args, "input_json", arg_input_json);
   xdp_dbus_language_complete_stream_response (
     object,
     invocation,
     NULL,
     model_request_get_handle (request));
-  model_request_finish (request, call_future, TRUE);
+  model_request_run (request, session, "StreamResponse", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -592,11 +421,8 @@ handle_language_stream_respond_guided (XdpDbusLanguage       *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GVariant) options = NULL;
-  g_autoptr(GVariant) sealed_media_fds = NULL;
-  g_autoptr(GUnixFDList) sealed_fd_list = NULL;
   g_autoptr(GPtrArray) sealed_fds = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions,
                                   invocation,
@@ -617,12 +443,8 @@ handle_language_stream_respond_guided (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  if (!model_seal_fds (arg_media_fds,
-                       fd_list,
-                       &sealed_media_fds,
-                       &sealed_fd_list,
-                       &sealed_fds,
-                       &error))
+  sealed_fds = model_seal_fds (arg_media_fds, fd_list, &error);
+  if (!sealed_fds)
     {
       g_dbus_method_invocation_return_gerror (invocation, error);
       return G_DBUS_METHOD_INVOCATION_HANDLED;
@@ -631,7 +453,6 @@ handle_language_stream_respond_guided (XdpDbusLanguage       *object,
   request = model_request_new (language->context,
                                app_info,
                                G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
                                model_session_get_session (session),
                                arg_options,
                                &error);
@@ -641,33 +462,17 @@ handle_language_stream_respond_guided (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  model_request_connect_loading (request);
-  model_request_connect_signal (request,
-                                "guided-snapshot-received",
-                                G_CALLBACK (forward_guided_snapshot_received));
-  model_request_connect_signal (request,
-                                "guided-tool-calls-received",
-                                G_CALLBACK (forward_guided_tool_calls_received));
-  connect_generation_signals (request, arg_options);
-  call_future = xdp_dbus_impl_language_call_stream_respond_guided_future (
-    language->impl,
-    model_request_get_handle (request),
-    model_request_get_session_handle (request),
-    arg_prompt,
-    sealed_media_fds,
-    arg_fields,
-    arg_tools,
-    options,
-    sealed_fd_list);
-  model_request_take_sealed_fds (request,
-                                  g_steal_pointer (&sealed_fds),
-                                  g_steal_pointer (&sealed_fd_list));
+  g_autoptr(JsonObject) args = json_object_new ();
+  json_object_set_member (args, "options", json_gvariant_serialize (options));
+  model_request_set_media_paths (request, args, sealed_fds);
+  json_object_set_string_member (args, "prompt", arg_prompt);
+  model_set_guided_arguments (args, arg_fields, arg_tools, NULL);
   xdp_dbus_language_complete_stream_respond_guided (
     object,
     invocation,
     NULL,
     model_request_get_handle (request));
-  model_request_finish (request, call_future, TRUE);
+  model_request_run (request, session, "StreamRespondGuided", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -690,11 +495,8 @@ handle_language_stream_submit_tool_results_guided (
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GVariant) options = NULL;
-  g_autoptr(GVariant) sealed_media_fds = NULL;
-  g_autoptr(GUnixFDList) sealed_fd_list = NULL;
   g_autoptr(GPtrArray) sealed_fds = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions,
                                   invocation,
@@ -716,12 +518,8 @@ handle_language_stream_submit_tool_results_guided (
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  if (!model_seal_fds (arg_media_fds,
-                       fd_list,
-                       &sealed_media_fds,
-                       &sealed_fd_list,
-                       &sealed_fds,
-                       &error))
+  sealed_fds = model_seal_fds (arg_media_fds, fd_list, &error);
+  if (!sealed_fds)
     {
       g_dbus_method_invocation_return_gerror (invocation, error);
       return G_DBUS_METHOD_INVOCATION_HANDLED;
@@ -730,7 +528,6 @@ handle_language_stream_submit_tool_results_guided (
   request = model_request_new (language->context,
                                app_info,
                                G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
                                model_session_get_session (session),
                                arg_options,
                                &error);
@@ -740,34 +537,17 @@ handle_language_stream_submit_tool_results_guided (
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  model_request_connect_loading (request);
-  model_request_connect_signal (request,
-                                "guided-snapshot-received",
-                                G_CALLBACK (forward_guided_snapshot_received));
-  model_request_connect_signal (request,
-                                "guided-tool-calls-received",
-                                G_CALLBACK (forward_guided_tool_calls_received));
-  connect_generation_signals (request, arg_options);
-  call_future = xdp_dbus_impl_language_call_stream_submit_tool_results_guided_future (
-      language->impl,
-      model_request_get_handle (request),
-      model_request_get_session_handle (request),
-      arg_prompt,
-      sealed_media_fds,
-      arg_results,
-      arg_fields,
-      arg_tools,
-      options,
-      sealed_fd_list);
-  model_request_take_sealed_fds (request,
-                                  g_steal_pointer (&sealed_fds),
-                                  g_steal_pointer (&sealed_fd_list));
+  g_autoptr(JsonObject) args = json_object_new ();
+  json_object_set_member (args, "options", json_gvariant_serialize (options));
+  model_request_set_media_paths (request, args, sealed_fds);
+  json_object_set_string_member (args, "prompt", arg_prompt);
+  model_set_guided_arguments (args, arg_fields, arg_tools, arg_results);
   xdp_dbus_language_complete_stream_submit_tool_results_guided (
     object,
     invocation,
     NULL,
     model_request_get_handle (request));
-  model_request_finish (request, call_future, TRUE);
+  model_request_run (request, session, "StreamSubmitToolResultsGuided", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -783,9 +563,8 @@ handle_language_stream_embed (XdpDbusLanguage       *object,
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
-  g_autoptr(GVariant) options = NULL;
+  g_autoptr(JsonObject) options = NULL;
   g_autoptr(GError) error = NULL;
-  DexFuture *call_future;
 
   session = model_session_lookup (language->sessions,
                                   invocation,
@@ -809,7 +588,6 @@ handle_language_stream_embed (XdpDbusLanguage       *object,
   request = model_request_new (language->context,
                                app_info,
                                G_DBUS_INTERFACE_SKELETON (language),
-                               G_DBUS_PROXY (language->impl),
                                model_session_get_session (session),
                                arg_options,
                                &error);
@@ -819,20 +597,13 @@ handle_language_stream_embed (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  model_request_connect_loading (request);
-  model_request_connect_signal (request,
-                                "embedding-received",
-                                G_CALLBACK (forward_embedding_received));
-  call_future = xdp_dbus_impl_language_call_stream_embed_future (
-    language->impl,
-    model_request_get_handle (request),
-    model_request_get_session_handle (request),
-    arg_text,
-    options);
+  g_autoptr(JsonObject) args = json_object_new ();
+  json_object_set_object_member (args, "options", g_steal_pointer (&options));
+  json_object_set_string_member (args, "text", arg_text);
   xdp_dbus_language_complete_stream_embed (object,
                                            invocation,
                                            model_request_get_handle (request));
-  model_request_finish (request, call_future, TRUE);
+  model_request_run (request, session, "StreamEmbed", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -857,7 +628,6 @@ language_dispose (GObject *object)
   Language *language = (Language *) object;
 
   g_clear_object (&language->sessions);
-  g_clear_object (&language->impl);
 
   G_OBJECT_CLASS (language_parent_class)->dispose (object);
 }
@@ -876,54 +646,26 @@ language_class_init (LanguageClass *klass)
 }
 
 static Language *
-language_new (XdpContext          *context,
-              XdpDbusImplLanguage *impl)
+language_new (XdpContext *context)
 {
   Language *language;
 
   language = g_object_new (language_get_type (), NULL);
   language->context = context;
-  language->impl = g_object_ref (impl);
   language->sessions = model_session_store_new ();
 
-  g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (language->impl), G_MAXINT);
   xdp_dbus_language_set_version (XDP_DBUS_LANGUAGE (language), 1);
 
   return language;
 }
 
-DexFuture *
-init_language (gpointer user_data)
+void
+init_language (XdpContext *context)
 {
-  XdpContext *context = XDP_CONTEXT (user_data);
-  g_autoptr(Language) language = NULL;
-  GDBusConnection *connection = xdp_context_get_connection (context);
-  XdpPortalConfig *config = xdp_context_get_config (context);
-  XdpImplConfig *impl_config;
-  g_autoptr(XdpDbusImplLanguage) impl = NULL;
-  g_autoptr(GError) error = NULL;
-
-  impl_config = xdp_portal_config_find (config, LANGUAGE_DBUS_IMPL_IFACE);
-  if (impl_config == NULL)
-    return dex_future_new_true ();
-
-  impl = dex_await_object (
-    xdp_dbus_impl_language_proxy_new_future (connection,
-                                             G_DBUS_PROXY_FLAGS_NONE,
-                                             impl_config->dbus_name,
-                                             DESKTOP_DBUS_PATH),
-    &error);
-  if (impl == NULL)
-    {
-      g_warning ("Failed to create language proxy: %s", error->message);
-      return dex_future_new_false ();
-    }
-
-  language = language_new (context, impl);
+  g_autoptr(Language) language = language_new (context);
   xdp_context_take_and_export_portal (
     context,
     G_DBUS_INTERFACE_SKELETON (g_steal_pointer (&language)),
     XDP_ENTITLEMENT_LANGUAGE,
     XDP_CONTEXT_EXPORT_FLAGS_RUN_IN_FIBER);
-  return dex_future_new_true ();
 }

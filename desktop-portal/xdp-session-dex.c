@@ -31,6 +31,8 @@ typedef struct _XdpSessionDex
   XdpObjectPathClaim *claim; /* (owned) (not nullable) */
   DexPromise *close_promise; /* (owned) (not nullable) */
   DexPromise *cancel_promise; /* (owned) (not nullable) */
+  XdpSessionCloseFunc close_func;
+  gpointer close_data;
   gboolean exported;
   gboolean closed_emitted;
 } XdpSessionDex;
@@ -90,11 +92,36 @@ xdp_session_dex_close (XdpSessionDex *session)
   xdp_session_dex_close_local (session);
 }
 
+void
+xdp_session_dex_set_close_func (XdpSessionDex       *session,
+                                XdpSessionCloseFunc  func,
+                                gpointer             data)
+{
+  session->close_func = func;
+  session->close_data = data;
+}
+
 static gboolean
 xdp_session_dex_handle_close (XdpDbusSession        *object,
                               GDBusMethodInvocation *invocation)
 {
   g_autoptr(XdpSessionDex) session = g_object_ref (XDP_SESSION_DEX (object));
+  g_autoptr(GError) error = NULL;
+
+  if (session->exported && session->close_func &&
+      !dex_await (session->close_func (session->close_data), &error))
+    {
+      g_autofree char *name = g_dbus_error_get_remote_error (error);
+
+      if (name)
+        {
+          g_dbus_error_strip_remote_error (error);
+          g_dbus_method_invocation_return_dbus_error (invocation, name, error->message);
+        }
+      else
+        g_dbus_method_invocation_return_gerror (invocation, error);
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
 
   xdp_session_dex_close (session);
   xdp_dbus_session_complete_close (XDP_DBUS_SESSION (session), invocation);
