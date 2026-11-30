@@ -242,6 +242,17 @@ def _expect_dbus_error(name):
     assert excinfo.value.get_dbus_name() == name
 
 
+def _call_as_session_owner(portal, request, method, **kwargs):
+    other = _new_bus()
+    try:
+        foreign = xdp.get_portal_iface(other, portal)
+        with _expect_dbus_error(ACCESS_DENIED):
+            getattr(foreign, method)(*kwargs.values())
+    finally:
+        other.close()
+    return request.call(method, **kwargs)
+
+
 def _vision_options(method):
     options = {
         "execution_mode": dbus.String("background", variant_level=1),
@@ -897,7 +908,8 @@ class TestModelPortals:
         with _record_signals(
             dbus_con, LANGUAGE, ("TokenReceived", "GuidedSnapshotReceived")
         ) as signals:
-            response = xdp.Request(dbus_con, interface).call(
+            response = _call_as_session_owner(
+                LANGUAGE, xdp.Request(dbus_con, interface),
                 "MeasureRequest",
                 session_handle=session.handle,
                 input_json="Classify this message",
@@ -1376,7 +1388,8 @@ class TestModelPortals:
                 fd = _new_memfd("language-media", media)
                 try:
                     request = xdp.Request(dbus_con, interface)
-                    response = request.call(
+                    response = _call_as_session_owner(
+                        LANGUAGE, request,
                         "StreamResponse",
                         session_handle=session.handle,
                         input_json=input_json,
@@ -1461,7 +1474,7 @@ class TestModelPortals:
             kwargs["fields"] = fields
             kwargs["tools"] = tools
             kwargs["options"] = options
-            response = request.call(method, **kwargs)
+            response = _call_as_session_owner(LANGUAGE, request, method, **kwargs)
 
         assert response is not None
         assert response.response == 0
@@ -1547,7 +1560,8 @@ class TestModelPortals:
             dbus_con, LANGUAGE, ("ModelLoading", "EmbeddingReceived")
         ) as signals:
             request = xdp.Request(dbus_con, interface)
-            response = request.call(
+            response = _call_as_session_owner(
+                LANGUAGE, request,
                 "StreamEmbed",
                 session_handle=session.handle,
                 text="Embed this",
@@ -1586,7 +1600,8 @@ class TestModelPortals:
             fd = _new_memfd("speech-audio", audio)
             try:
                 request = xdp.Request(dbus_con, interface)
-                response = request.call(
+                response = _call_as_session_owner(
+                    SPOKEN_LANGUAGE, request,
                     "StreamTranscribe",
                     session_handle=session.handle,
                     audio_fd=dbus.types.UnixFd(fd),
@@ -1621,7 +1636,8 @@ class TestModelPortals:
             dbus_con, SPOKEN_LANGUAGE, ("ModelLoading", "AudioReceived")
         ) as signals:
             request = xdp.Request(dbus_con, interface)
-            response = request.call(
+            response = _call_as_session_owner(
+                SPOKEN_LANGUAGE, request,
                 "StreamSynthesize",
                 session_handle=session.handle,
                 text="Hello.",
@@ -1678,7 +1694,8 @@ class TestModelPortals:
             fd = _new_memfd("vision-image", image)
             try:
                 request = xdp.Request(dbus_con, interface)
-                response = request.call(
+                response = _call_as_session_owner(
+                    VISION, request,
                     method,
                     session_handle=session.handle,
                     image_fd=dbus.types.UnixFd(fd),
