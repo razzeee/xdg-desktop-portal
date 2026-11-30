@@ -13,7 +13,7 @@
 #include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
-#include "xdp-dbus.h"
+#include "xdp-dbus-experimental.h"
 #include "xdp-utils.h"
 
 typedef struct _SpokenLanguage SpokenLanguage;
@@ -21,7 +21,7 @@ typedef struct _SpokenLanguageClass SpokenLanguageClass;
 
 struct _SpokenLanguage
 {
-  XdpDbusSpokenLanguageSkeleton parent_instance;
+  XdpDbusSpokenLanguage1Skeleton parent_instance;
 
   XdpContext *context;
   XdpSessionDexStore *sessions;
@@ -29,15 +29,15 @@ struct _SpokenLanguage
 
 struct _SpokenLanguageClass
 {
-  XdpDbusSpokenLanguageSkeletonClass parent_class;
+  XdpDbusSpokenLanguage1SkeletonClass parent_class;
 };
 
 GType spoken_language_get_type (void);
 
-static void spoken_language_iface_init (XdpDbusSpokenLanguageIface *iface);
+static void spoken_language_iface_init (XdpDbusSpokenLanguage1Iface *iface);
 
-G_DEFINE_TYPE_WITH_CODE (SpokenLanguage, spoken_language, XDP_DBUS_TYPE_SPOKEN_LANGUAGE_SKELETON,
-                         G_IMPLEMENT_INTERFACE (XDP_DBUS_TYPE_SPOKEN_LANGUAGE,
+G_DEFINE_TYPE_WITH_CODE (SpokenLanguage, spoken_language, XDP_DBUS_TYPE_SPOKEN_LANGUAGE1_SKELETON,
+                         G_IMPLEMENT_INTERFACE (XDP_DBUS_TYPE_SPOKEN_LANGUAGE1,
                                                 spoken_language_iface_init))
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (SpokenLanguage, g_object_unref)
@@ -61,10 +61,10 @@ static const char * const spoken_language_synthesize_use_cases[] = {
 };
 
 static gboolean
-handle_spoken_language_get_use_case_availability (XdpDbusSpokenLanguage *object,
-                                                  GDBusMethodInvocation *invocation,
-                                                  const char            *arg_use_case,
-                                                  GVariant              *arg_options)
+handle_spoken_language_get_use_case_availability (XdpDbusSpokenLanguage1 *object,
+                                                  GDBusMethodInvocation  *invocation,
+                                                  const char             *arg_use_case,
+                                                  GVariant               *arg_options)
 {
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
   g_autoptr(GVariant) availability = NULL;
@@ -80,7 +80,7 @@ handle_spoken_language_get_use_case_availability (XdpDbusSpokenLanguage *object,
     {
       availability = model_unsupported_use_case_availability (arg_use_case);
 
-      xdp_dbus_spoken_language_complete_get_use_case_availability (
+      xdp_dbus_spoken_language1_complete_get_use_case_availability (
         object,
         invocation,
         availability);
@@ -97,7 +97,7 @@ handle_spoken_language_get_use_case_availability (XdpDbusSpokenLanguage *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  xdp_dbus_spoken_language_complete_get_use_case_availability (
+  xdp_dbus_spoken_language1_complete_get_use_case_availability (
     object,
     invocation,
     availability);
@@ -105,12 +105,12 @@ handle_spoken_language_get_use_case_availability (XdpDbusSpokenLanguage *object,
 }
 
 static gboolean
-handle_spoken_language_create_session (XdpDbusSpokenLanguage *object,
-                                       GDBusMethodInvocation *invocation,
-                                       const char            *arg_parent_window,
-                                       const char            *arg_use_case,
-                                       const char            *arg_instructions,
-                                       GVariant              *arg_options)
+handle_spoken_language_create_session (XdpDbusSpokenLanguage1 *object,
+                                       GDBusMethodInvocation  *invocation,
+                                       const char             *arg_parent_window,
+                                       const char             *arg_use_case,
+                                       const char             *arg_instructions,
+                                       GVariant               *arg_options)
 {
   SpokenLanguage *spoken_language = (SpokenLanguage *) object;
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
@@ -155,7 +155,7 @@ handle_spoken_language_create_session (XdpDbusSpokenLanguage *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  xdp_dbus_spoken_language_complete_create_session (
+  xdp_dbus_spoken_language1_complete_create_session (
     object,
     invocation,
     model_request_get_handle (request));
@@ -171,10 +171,10 @@ handle_spoken_language_create_session (XdpDbusSpokenLanguage *object,
 }
 
 static gboolean
-handle_spoken_language_prewarm (XdpDbusSpokenLanguage *object,
-                                GDBusMethodInvocation *invocation,
-                                const char            *arg_session_handle,
-                                GVariant              *arg_options)
+handle_spoken_language_prewarm (XdpDbusSpokenLanguage1 *object,
+                                GDBusMethodInvocation  *invocation,
+                                const char             *arg_session_handle,
+                                GVariant               *arg_options)
 {
   SpokenLanguage *spoken_language = (SpokenLanguage *) object;
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
@@ -207,7 +207,7 @@ handle_spoken_language_prewarm (XdpDbusSpokenLanguage *object,
     }
 
   g_autoptr(JsonObject) args = json_object_new ();
-  xdp_dbus_spoken_language_complete_prewarm (
+  xdp_dbus_spoken_language1_complete_prewarm (
     object,
     invocation,
     model_request_get_handle (request));
@@ -217,12 +217,12 @@ handle_spoken_language_prewarm (XdpDbusSpokenLanguage *object,
 }
 
 static gboolean
-handle_spoken_language_stream_transcribe (XdpDbusSpokenLanguage *object,
-                                          GDBusMethodInvocation *invocation,
-                                          GUnixFDList           *fd_list,
-                                          const char            *arg_session_handle,
-                                          GVariant              *arg_audio_fd,
-                                          GVariant              *arg_options)
+handle_spoken_language_stream_transcribe (XdpDbusSpokenLanguage1 *object,
+                                          GDBusMethodInvocation  *invocation,
+                                          GUnixFDList            *fd_list,
+                                          const char             *arg_session_handle,
+                                          GVariant               *arg_audio_fd,
+                                          GVariant               *arg_options)
 {
   SpokenLanguage *spoken_language = (SpokenLanguage *) object;
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
@@ -273,7 +273,7 @@ handle_spoken_language_stream_transcribe (XdpDbusSpokenLanguage *object,
   g_autoptr(JsonObject) args = json_object_new ();
   json_object_set_object_member (args, "options", g_steal_pointer (&options));
   model_request_set_media_path (request, args, "audio_path", sealed_audio);
-  xdp_dbus_spoken_language_complete_stream_transcribe (
+  xdp_dbus_spoken_language1_complete_stream_transcribe (
     object,
     invocation,
     NULL,
@@ -300,11 +300,11 @@ synthesis_input_error (const char *text, JsonObject *options)
 }
 
 static gboolean
-handle_spoken_language_stream_synthesize (XdpDbusSpokenLanguage *object,
-                                          GDBusMethodInvocation *invocation,
-                                          const char            *arg_session_handle,
-                                          const char            *arg_text,
-                                          GVariant              *arg_options)
+handle_spoken_language_stream_synthesize (XdpDbusSpokenLanguage1 *object,
+                                          GDBusMethodInvocation  *invocation,
+                                          const char             *arg_session_handle,
+                                          const char             *arg_text,
+                                          GVariant               *arg_options)
 {
   SpokenLanguage *spoken_language = (SpokenLanguage *) object;
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
@@ -354,7 +354,7 @@ handle_spoken_language_stream_synthesize (XdpDbusSpokenLanguage *object,
     }
 
   g_autoptr(JsonObject) args = json_object_new ();
-  xdp_dbus_spoken_language_complete_stream_synthesize (
+  xdp_dbus_spoken_language1_complete_stream_synthesize (
     object,
     invocation,
     model_request_get_handle (request));
@@ -373,7 +373,7 @@ handle_spoken_language_stream_synthesize (XdpDbusSpokenLanguage *object,
 }
 
 static void
-spoken_language_iface_init (XdpDbusSpokenLanguageIface *iface)
+spoken_language_iface_init (XdpDbusSpokenLanguage1Iface *iface)
 {
   iface->handle_get_use_case_availability = handle_spoken_language_get_use_case_availability;
   iface->handle_create_session = handle_spoken_language_create_session;
@@ -414,7 +414,7 @@ spoken_language_new (XdpContext *context)
   spoken_language->context = context;
   spoken_language->sessions = model_session_store_new ();
 
-  xdp_dbus_spoken_language_set_version (XDP_DBUS_SPOKEN_LANGUAGE (spoken_language), 1);
+  xdp_dbus_spoken_language1_set_version (XDP_DBUS_SPOKEN_LANGUAGE1 (spoken_language), 1);
 
   return spoken_language;
 }
@@ -422,7 +422,12 @@ spoken_language_new (XdpContext *context)
 void
 init_spoken_language (XdpContext *context)
 {
-  g_autoptr(SpokenLanguage) spoken_language = spoken_language_new (context);
+  g_autoptr(SpokenLanguage) spoken_language = NULL;
+
+  if (!xdp_context_is_experimental_portal_enabled (context, "SpokenLanguage1"))
+    return;
+
+  spoken_language = spoken_language_new (context);
   xdp_context_take_and_export_portal (
     context,
     G_DBUS_INTERFACE_SKELETON (g_steal_pointer (&spoken_language)),

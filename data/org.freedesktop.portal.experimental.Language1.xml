@@ -6,8 +6,12 @@
 
 <node name="/" xmlns:doc="http://www.freedesktop.org/dbus/1.0/doc.dtd">
   <!--
-      org.freedesktop.portal.Language:
+      org.freedesktop.portal.experimental.Language1:
       @short_description: Portal for local language model tasks
+
+      **Interface**: ``org.freedesktop.portal.experimental.Language1``
+
+      **Version**: Experimental 🧪
 
       The Language portal lets sandboxed applications use local text model
       capabilities selected and governed by the system portal backend.
@@ -69,18 +73,19 @@
       Snapshots are complete objects validated against the schema; schema
       validity does not establish factual correctness.
 
-      This documentation describes version 1 of this interface.
+      To enable this :doc:`experimental portal <experimental-portals>`, include
+      ``Language1`` in ``XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL``.
 
       Entitlements
       ~~~~~~~~~~~~
 
-      ``org.freedesktop.portal.Language`` · version 1
+      ``org.freedesktop.portal.experimental.Language1`` · version 1
         Gates general access to the Language portal.
 
       See :doc:`entitlements` for general information about the
       entitlement system.
   -->
-  <interface name="org.freedesktop.portal.Language">
+  <interface name="org.freedesktop.portal.experimental.Language1">
     <!--
         MeasureRequest:
         @session_handle: A language generation session owned by the caller

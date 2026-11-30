@@ -25,10 +25,14 @@ INVALID_ARGUMENT = "org.freedesktop.portal.Error.InvalidArgument"
 ACCESS_DENIED = "org.freedesktop.DBus.Error.AccessDenied"
 REQUIRED_SEALS = fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK
 
+LANGUAGE = "experimental.Language1"
+SPOKEN_LANGUAGE = "experimental.SpokenLanguage1"
+VISION = "experimental.Vision1"
+
 MODALITIES = (
-    pytest.param("Language", "language.summarize", id="language"),
-    pytest.param("SpokenLanguage", "speech.transcribe", id="spoken-language"),
-    pytest.param("Vision", "vision.describe", id="vision"),
+    pytest.param(LANGUAGE, "language.summarize", id="language"),
+    pytest.param(SPOKEN_LANGUAGE, "speech.transcribe", id="spoken-language"),
+    pytest.param(VISION, "vision.describe", id="vision"),
 )
 
 VISION_STREAMS = (
@@ -70,6 +74,13 @@ VISION_STREAMS = (
 )
 
 _session_tokens = count()
+
+
+@pytest.fixture
+def xdp_overwrite_env():
+    return {
+        "XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL": "Language1,SpokenLanguage1,Vision1"
+    }
 
 
 @pytest.fixture
@@ -127,7 +138,7 @@ def _create_session(
     instructions="Session instructions",
 ):
     interface = xdp.get_portal_iface(bus, portal)
-    token = f"{portal.lower()}_session_{next(_session_tokens)}"
+    token = f"model_session_{next(_session_tokens)}"
     request = xdp.Request(bus, interface)
     response = request.call(
         "CreateSession",
@@ -253,6 +264,27 @@ def _vision_options(method):
 
 
 class TestModelPortals:
+    @pytest.mark.parametrize(
+        "xdp_overwrite_env,enabled",
+        [
+            ({}, set()),
+            (
+                {"XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL": "SpokenLanguage1"},
+                {SPOKEN_LANGUAGE},
+            ),
+        ],
+    )
+    def test_experimental_opt_in(self, portals, dbus_con, enabled):
+        desktop = xdp.get_xdp_dbus_object(dbus_con)
+        xml = desktop.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
+        interfaces = {
+            node.attrib["name"] for node in ET.fromstring(xml).findall("interface")
+        }
+        for portal in (LANGUAGE, SPOKEN_LANGUAGE, VISION):
+            assert (f"org.freedesktop.portal.{portal}" in interfaces) == (
+                portal in enabled
+            )
+
     @pytest.mark.parametrize("portal,use_case", MODALITIES)
     @pytest.mark.parametrize(
         "xdp_app_info",
@@ -267,11 +299,38 @@ class TestModelPortals:
             interface.GetUseCaseAvailability(use_case, {})
         assert not daemon.calls["GetUseCaseAvailability"]
 
+    @pytest.mark.parametrize(
+        "xdp_app_info,portal,use_case",
+        [
+            (
+                xdp.AppInfoFlatpak(
+                    entitlements_version=1,
+                    entitlements=[f"org.freedesktop.portal.{portal}"],
+                ),
+                portal,
+                use_case,
+            )
+            for portal, use_case in [
+                (LANGUAGE, "language.summarize"),
+                (SPOKEN_LANGUAGE, "speech.transcribe"),
+                (VISION, "vision.describe"),
+            ]
+        ],
+        indirect=["xdp_app_info"],
+    )
+    def test_model_portal_with_entitlement(
+        self, daemon, portals, dbus_con, portal, use_case
+    ):
+        interface = xdp.get_portal_iface(dbus_con, portal)
+        available, _, _ = interface.GetUseCaseAvailability(use_case, {})
+        assert available
+        assert daemon.calls["GetUseCaseAvailability"]
+
     def test_cancel_before_daemon_opens_media(self, daemon, portals, dbus_con):
         speech, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.transcribe"
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
-        language, other, _, _ = _create_session(dbus_con, "Language", "language.embed")
+        language, other, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         daemon.stall = "StreamTranscribe"
         contents = b"first request's immutable media"
         fd = _new_memfd("slow-reader", contents)
@@ -306,12 +365,12 @@ class TestModelPortals:
         _assert_media(daemon, contents)
 
     def test_cancel_at_media_capacity(self, daemon, portals, dbus_con):
-        speech = xdp.get_portal_iface(dbus_con, "SpokenLanguage")
+        speech = xdp.get_portal_iface(dbus_con, SPOKEN_LANGUAGE)
         sessions = [
-            _create_session(dbus_con, "SpokenLanguage", "speech.transcribe")[1]
+            _create_session(dbus_con, SPOKEN_LANGUAGE, "speech.transcribe")[1]
             for _ in range(16)
         ]
-        language, other, _, _ = _create_session(dbus_con, "Language", "language.embed")
+        language, other, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         daemon.stall = "StreamTranscribe"
         fd = _new_memfd("saturated", b"audio")
         try:
@@ -336,7 +395,7 @@ class TestModelPortals:
 
     def test_queued_media_bound(self, daemon, portals, dbus_con):
         speech, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.transcribe"
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
         daemon.stall = "StreamTranscribe"
         fd = _new_memfd("queued", b"audio")
@@ -361,9 +420,7 @@ class TestModelPortals:
     def test_close_prewarm_does_not_cancel_session_inference(
         self, daemon, portals, dbus_con
     ):
-        language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.embed"
-        )
+        language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         daemon.stall = "Prewarm"
         request = xdp.Request(dbus_con, language)
         with _close_when(request, lambda: bool(daemon.calls["Prewarm"])):
@@ -387,9 +444,7 @@ class TestModelPortals:
     def test_cancel_with_another_request_on_session(
         self, daemon, portals, dbus_con, second, cancel_fails
     ):
-        language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.embed"
-        )
+        language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         daemon.stall = "StreamEmbed"
         first = language.StreamEmbed(session.handle, "first", {})
         xdp.wait_for(lambda: len(daemon.calls["StreamEmbed"]) == 1)
@@ -436,9 +491,7 @@ class TestModelPortals:
 
     @pytest.mark.parametrize("vector", ["invalid", ["NaN"]])
     def test_malformed_intermediate_embedding(self, daemon, portals, dbus_con, vector):
-        language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.embed"
-        )
+        language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         replies = daemon.replies
 
         def invalid_embedding(method, params):
@@ -455,9 +508,9 @@ class TestModelPortals:
 
     def test_prewarm_overload(self, daemon, portals, dbus_con):
         sessions = [
-            _create_session(dbus_con, "Language", "language.embed")[1] for _ in range(4)
+            _create_session(dbus_con, LANGUAGE, "language.embed")[1] for _ in range(4)
         ]
-        language = xdp.get_portal_iface(dbus_con, "Language")
+        language = xdp.get_portal_iface(dbus_con, LANGUAGE)
         daemon.stall = "Prewarm"
         for session in sessions:
             language.Prewarm(session.handle, {})
@@ -471,12 +524,12 @@ class TestModelPortals:
         assert "aileron.Inference.ModelUnavailable" in response.results["error"]
 
     def test_interactive_during_background_saturation(self, daemon, portals, dbus_con):
-        language = xdp.get_portal_iface(dbus_con, "Language")
+        language = xdp.get_portal_iface(dbus_con, LANGUAGE)
         sessions = [
-            _create_session(dbus_con, "Language", "language.analyze")[1]
+            _create_session(dbus_con, LANGUAGE, "language.analyze")[1]
             for _ in range(16)
         ]
-        _, other, _, _ = _create_session(dbus_con, "Language", "language.embed")
+        _, other, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         daemon.stall = "StreamResponse"
         for session in sessions:
             language.StreamResponse(
@@ -507,7 +560,7 @@ class TestModelPortals:
     )
     def test_invalid_synthesis_chunk(self, daemon, portals, dbus_con, changed):
         speech, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.synthesize"
+            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
         replies = daemon.replies
 
@@ -534,7 +587,7 @@ class TestModelPortals:
     @pytest.mark.parametrize("field", ["kind", "finish_reason"])
     def test_invalid_generation_field(self, daemon, portals, dbus_con, field):
         language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         replies = daemon.replies
 
@@ -562,7 +615,7 @@ class TestModelPortals:
 
     def test_overlapping_synthesis_error(self, daemon, portals, dbus_con):
         speech, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.synthesize"
+            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
         daemon.stall = "StreamSynthesize"
         speech.StreamSynthesize(session.handle, "first", {})
@@ -577,7 +630,7 @@ class TestModelPortals:
 
     def test_cancel_reasoning_query(self, daemon, portals, dbus_con):
         language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         daemon.stall = "GetReasoningCapabilities"
         request = xdp.Request(dbus_con, language)
@@ -606,7 +659,7 @@ class TestModelPortals:
 
     def test_private_session_id_not_in_errors(self, daemon, portals, dbus_con):
         language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         daemon.failure = {
             "error": "aileron.Inference.SessionNotFound",
@@ -624,7 +677,7 @@ class TestModelPortals:
     def test_depth_rejects_dimensions_outside_dbus_int32(
         self, daemon, portals, dbus_con
     ):
-        vision, session, _, _ = _create_session(dbus_con, "Vision", "vision.depth")
+        vision, session, _, _ = _create_session(dbus_con, VISION, "vision.depth")
         daemon.failure = {
             "parameters": {
                 "depth": {
@@ -732,9 +785,7 @@ class TestModelPortals:
             )
             dialog.chmod(0o755)
         daemon.prompt = True
-        response = xdp.Request(
-            dbus_con, xdp.get_portal_iface(dbus_con, "Language")
-        ).call(
+        response = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, LANGUAGE)).call(
             "CreateSession",
             parent_window="",
             use_case="language.analyze",
@@ -754,7 +805,7 @@ class TestModelPortals:
 
     def test_language_measurement_and_schema_options(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         schema = '{"type":"object","properties":{"category":{"type":"string"}}}'
         options = {
@@ -765,7 +816,7 @@ class TestModelPortals:
         fields = dbus.Array([], signature="(sssb)")
         tools = dbus.Array([], signature="(sss)")
         with _record_signals(
-            dbus_con, "Language", ("TokenReceived", "GuidedSnapshotReceived")
+            dbus_con, LANGUAGE, ("TokenReceived", "GuidedSnapshotReceived")
         ) as signals:
             response = xdp.Request(dbus_con, interface).call(
                 "MeasureRequest",
@@ -809,7 +860,7 @@ class TestModelPortals:
         self, daemon, portals, dbus_con
     ):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         with _expect_dbus_error("org.freedesktop.DBus.Error.NotSupported"):
             xdp.Request(dbus_con, interface).call(
@@ -829,7 +880,7 @@ class TestModelPortals:
         self, daemon, portals, dbus_con
     ):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         daemon.stall = "MeasureRequest"
         media = b"measurement media"
@@ -866,7 +917,7 @@ class TestModelPortals:
     @pytest.mark.parametrize("count", [None, "not an integer"])
     def test_optional_token_count(self, daemon, portals, dbus_con, count):
         language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         replies = daemon.replies
 
@@ -899,17 +950,17 @@ class TestModelPortals:
         self, daemon, portals, dbus_con, include_reasoning
     ):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         other = _new_bus()
         other.set_exit_on_disconnect(False)
         try:
             with (
                 _record_signals(
-                    dbus_con, "Language", ("ReasoningReceived", "TokenReceived")
+                    dbus_con, LANGUAGE, ("ReasoningReceived", "TokenReceived")
                 ) as signals,
                 _record_signals(
-                    other, "Language", ("ReasoningReceived",)
+                    other, LANGUAGE, ("ReasoningReceived",)
                 ) as other_signals,
             ):
                 request = xdp.Request(dbus_con, interface)
@@ -956,7 +1007,7 @@ class TestModelPortals:
 
     def test_language_reasoning_capabilities(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         response = xdp.Request(dbus_con, interface).call(
             "GetReasoningCapabilities", session_handle=session.handle, options={}
@@ -968,7 +1019,7 @@ class TestModelPortals:
         other = _new_bus()
         try:
             with _expect_dbus_error(ACCESS_DENIED):
-                xdp.Request(other, xdp.get_portal_iface(other, "Language")).call(
+                xdp.Request(other, xdp.get_portal_iface(other, LANGUAGE)).call(
                     "GetReasoningCapabilities",
                     session_handle=session.handle,
                     options={},
@@ -979,7 +1030,7 @@ class TestModelPortals:
 
     def test_language_rejects_conflicting_reasoning(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         with _expect_dbus_error("org.freedesktop.DBus.Error.InvalidArgs"):
             xdp.Request(dbus_con, interface).call(
@@ -996,16 +1047,20 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal in ("Language", "SpokenLanguage", "Vision"):
+        for portal in (LANGUAGE, SPOKEN_LANGUAGE, VISION):
             xdp.check_version(dbus_con, portal, 1)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
         xml = portal.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
         root = ET.fromstring(xml)
-        language = root.find("./interface[@name='org.freedesktop.portal.Language']")
+        language = root.find(
+            "./interface[@name='org.freedesktop.portal.experimental.Language1']"
+        )
         assert language is not None
         assert language.find("./method[@name='GetReasoningCapabilities']") is not None
-        interface = root.find("./interface[@name='org.freedesktop.portal.Vision']")
+        interface = root.find(
+            "./interface[@name='org.freedesktop.portal.experimental.Vision1']"
+        )
         assert interface is not None
         depth_signal = interface.find("./signal[@name='VisionDepthReceived']")
         assert depth_signal is not None
@@ -1032,9 +1087,9 @@ class TestModelPortals:
     @pytest.mark.parametrize(
         "portal,use_case",
         (
-            pytest.param("Language", "speech.transcribe", id="language"),
-            pytest.param("SpokenLanguage", "vision.describe", id="spoken-language"),
-            pytest.param("Vision", "language.summarize", id="vision"),
+            pytest.param(LANGUAGE, "speech.transcribe", id="language"),
+            pytest.param(SPOKEN_LANGUAGE, "vision.describe", id="spoken-language"),
+            pytest.param(VISION, "language.summarize", id="vision"),
         ),
     )
     def test_unsupported_availability_is_local(
@@ -1053,9 +1108,9 @@ class TestModelPortals:
     @pytest.mark.parametrize(
         "portal,use_case",
         (
-            pytest.param("Language", "language.unknown", id="language"),
-            pytest.param("SpokenLanguage", "speech.unknown", id="spoken-language"),
-            pytest.param("Vision", "vision.unknown", id="vision"),
+            pytest.param(LANGUAGE, "language.unknown", id="language"),
+            pytest.param(SPOKEN_LANGUAGE, "speech.unknown", id="spoken-language"),
+            pytest.param(VISION, "vision.unknown", id="vision"),
         ),
     )
     def test_create_session_rejects_unsupported_use_case(
@@ -1123,13 +1178,13 @@ class TestModelPortals:
 
     def test_session_is_owned_by_calling_connection(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.summarize"
+            dbus_con, LANGUAGE, "language.summarize"
         )
         other_bus = _new_bus()
         other_bus.set_exit_on_disconnect(False)
 
         try:
-            other_interface = xdp.get_portal_iface(other_bus, "Language")
+            other_interface = xdp.get_portal_iface(other_bus, LANGUAGE)
             with _expect_dbus_error(ACCESS_DENIED):
                 xdp.Request(other_bus, other_interface).call(
                     "Prewarm",
@@ -1157,8 +1212,8 @@ class TestModelPortals:
         _close_session(session)
 
     def test_session_cannot_cross_modalities(self, daemon, portals, dbus_con):
-        _, session, _, _ = _create_session(dbus_con, "Language", "language.summarize")
-        spoken_language = xdp.get_portal_iface(dbus_con, "SpokenLanguage")
+        _, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.summarize")
+        spoken_language = xdp.get_portal_iface(dbus_con, SPOKEN_LANGUAGE)
 
         with _expect_dbus_error(ACCESS_DENIED):
             xdp.Request(dbus_con, spoken_language).call(
@@ -1172,7 +1227,7 @@ class TestModelPortals:
 
     def test_create_session_without_daemon(self, daemon, portals, dbus_con):
         os.unlink(daemon.server_address)
-        language = xdp.get_portal_iface(dbus_con, "Language")
+        language = xdp.get_portal_iface(dbus_con, LANGUAGE)
         response = xdp.Request(dbus_con, language).call(
             "CreateSession",
             parent_window="",
@@ -1185,7 +1240,7 @@ class TestModelPortals:
         assert response.results["error_name"] == "org.freedesktop.DBus.Error.Failed"
 
     def test_retry_failed_session_close(self, daemon, portals, dbus_con):
-        _, session, _, _ = _create_session(dbus_con, "Language", "language.analyze")
+        _, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
         daemon.failure = {"error": "org.varlink.service.MethodNotImplemented"}
         with _expect_dbus_error("org.freedesktop.DBus.Error.Failed"):
             session.session_interface.Close()
@@ -1196,14 +1251,14 @@ class TestModelPortals:
     def test_owner_disconnect_closes_session(self, daemon, portals, dbus_con):
         owner_bus = _new_bus()
         owner_bus.set_exit_on_disconnect(False)
-        _, session, _, _ = _create_session(owner_bus, "Language", "language.summarize")
+        _, session, _, _ = _create_session(owner_bus, LANGUAGE, "language.summarize")
         session_handle = str(session.handle)
         owner_bus.close()
         xdp.wait_for(
             lambda: daemon.calls["EndSession"] == [{"session_id": "private-id"}]
         )
 
-        language = xdp.get_portal_iface(dbus_con, "Language")
+        language = xdp.get_portal_iface(dbus_con, LANGUAGE)
         with _expect_dbus_error(ACCESS_DENIED):
             xdp.Request(dbus_con, language).call(
                 "Prewarm",
@@ -1216,7 +1271,7 @@ class TestModelPortals:
         self, daemon, portals, dbus_con
     ):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.translate"
+            dbus_con, LANGUAGE, "language.translate"
         )
         input_json = '[{"type":"input_text","text":"Hi"}]'
         media = b"immutable media"
@@ -1233,10 +1288,10 @@ class TestModelPortals:
         try:
             with (
                 _record_signals(
-                    dbus_con, "Language", ("ModelLoading", "TokenReceived")
+                    dbus_con, LANGUAGE, ("ModelLoading", "TokenReceived")
                 ) as signals,
                 _record_signals(
-                    other_bus, "Language", ("ModelLoading", "TokenReceived")
+                    other_bus, LANGUAGE, ("ModelLoading", "TokenReceived")
                 ) as other_signals,
             ):
                 fd = _new_memfd("language-media", media)
@@ -1285,7 +1340,7 @@ class TestModelPortals:
     )
     def test_language_guided_streams(self, daemon, portals, dbus_con, method):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         prompt = "Analyze this text"
         fields_value = [("summary", "string", "Short summary", True)]
@@ -1315,7 +1370,7 @@ class TestModelPortals:
             "TokenReceived",
         )
 
-        with _record_signals(dbus_con, "Language", names) as signals:
+        with _record_signals(dbus_con, LANGUAGE, names) as signals:
             request = xdp.Request(dbus_con, interface)
             kwargs = {
                 "session_handle": session.handle,
@@ -1370,7 +1425,7 @@ class TestModelPortals:
     @pytest.mark.parametrize("omit_calls", [True, False])
     def test_empty_guided_tool_calls(self, daemon, portals, dbus_con, omit_calls):
         language, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         replies = daemon.replies
 
@@ -1388,7 +1443,7 @@ class TestModelPortals:
 
         daemon.replies = empty_calls
         with _record_signals(
-            dbus_con, "Language", ("GuidedToolCallsReceived",)
+            dbus_con, LANGUAGE, ("GuidedToolCallsReceived",)
         ) as signals:
             request = xdp.Request(dbus_con, language)
             response = request.call(
@@ -1407,12 +1462,10 @@ class TestModelPortals:
         ]
 
     def test_language_stream_embed(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.embed"
-        )
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
 
         with _record_signals(
-            dbus_con, "Language", ("ModelLoading", "EmbeddingReceived")
+            dbus_con, LANGUAGE, ("ModelLoading", "EmbeddingReceived")
         ) as signals:
             request = xdp.Request(dbus_con, interface)
             response = request.call(
@@ -1442,13 +1495,13 @@ class TestModelPortals:
 
     def test_spoken_language_stream_transcribe(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.transcribe"
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
         audio = b"mock f32le audio"
 
         with _record_signals(
             dbus_con,
-            "SpokenLanguage",
+            SPOKEN_LANGUAGE,
             ("ModelLoading", "TranscriptionReceived"),
         ) as signals:
             fd = _new_memfd("speech-audio", audio)
@@ -1482,11 +1535,11 @@ class TestModelPortals:
 
     def test_spoken_language_stream_synthesize(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.synthesize"
+            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
 
         with _record_signals(
-            dbus_con, "SpokenLanguage", ("ModelLoading", "AudioReceived")
+            dbus_con, SPOKEN_LANGUAGE, ("ModelLoading", "AudioReceived")
         ) as signals:
             request = xdp.Request(dbus_con, interface)
             response = request.call(
@@ -1535,13 +1588,13 @@ class TestModelPortals:
         signal_name,
         expected_payloads,
     ):
-        interface, session, _, _ = _create_session(dbus_con, "Vision", use_case)
+        interface, session, _, _ = _create_session(dbus_con, VISION, use_case)
         image = b"\x89PNG\r\n\x1a\nmock image"
         instructions = f"{method} instructions"
         options, _ = _vision_options(method)
 
         with _record_signals(
-            dbus_con, "Vision", ("ModelLoading", signal_name)
+            dbus_con, VISION, ("ModelLoading", signal_name)
         ) as signals:
             fd = _new_memfd("vision-image", image)
             try:
@@ -1579,7 +1632,7 @@ class TestModelPortals:
     def test_vision_streams_require_exact_use_case(
         self, daemon, portals, dbus_con, method, wrong_use_case
     ):
-        interface, session, _, _ = _create_session(dbus_con, "Vision", wrong_use_case)
+        interface, session, _, _ = _create_session(dbus_con, VISION, wrong_use_case)
         fd = _new_memfd("wrong-vision-use-case", b"image")
         try:
             with _expect_dbus_error(INVALID_ARGUMENT):
@@ -1597,9 +1650,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_invalid_execution_mode(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.embed"
-        )
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
 
         with _expect_dbus_error(INVALID_ARGUMENT):
             xdp.Request(dbus_con, interface).call(
@@ -1618,14 +1669,14 @@ class TestModelPortals:
         "portal,use_case,method,kwargs",
         (
             pytest.param(
-                "Language",
+                LANGUAGE,
                 "language.summarize",
                 "StreamEmbed",
                 {"text": "text"},
                 id="language",
             ),
             pytest.param(
-                "SpokenLanguage",
+                SPOKEN_LANGUAGE,
                 "speech.transcribe",
                 "StreamSynthesize",
                 {"text": "text"},
@@ -1650,7 +1701,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_segment_rejects_wrong_prompt_type(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(dbus_con, "Vision", "vision.segment")
+        interface, session, _, _ = _create_session(dbus_con, VISION, "vision.segment")
         fd = _new_memfd("segment-wrong-option", b"image")
         try:
             with _expect_dbus_error(INVALID_ARGUMENT):
@@ -1681,9 +1732,9 @@ class TestModelPortals:
     )
     def test_synthesis_input_failure(self, daemon, portals, dbus_con, text, options):
         speech, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.synthesize"
+            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
-        with _record_signals(dbus_con, "SpokenLanguage", ("ModelLoading",)) as signals:
+        with _record_signals(dbus_con, SPOKEN_LANGUAGE, ("ModelLoading",)) as signals:
             response = xdp.Request(dbus_con, speech).call(
                 "StreamSynthesize",
                 session_handle=session.handle,
@@ -1699,7 +1750,7 @@ class TestModelPortals:
 
     def test_synthesize_rejects_empty_text(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
-            dbus_con, "SpokenLanguage", "speech.synthesize"
+            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
 
         with _expect_dbus_error(INVALID_ARGUMENT):
@@ -1714,9 +1765,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_stream_rejects_unsealable_file(self, daemon, portals, dbus_con, tmp_path):
-        interface, session, _, _ = _create_session(
-            dbus_con, "Vision", "vision.describe"
-        )
+        interface, session, _, _ = _create_session(dbus_con, VISION, "vision.describe")
         path = tmp_path / "image.png"
         path.write_bytes(b"image")
         fd = os.open(path, os.O_RDONLY)
@@ -1756,7 +1805,7 @@ class TestModelPortals:
 
     def test_cancel_during_session_creation(self, daemon, portals, dbus_con):
         daemon.stall = "CreateSession"
-        request = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, "Language"))
+        request = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, LANGUAGE))
         with _close_when(request, lambda: bool(daemon.calls["CreateSession"])):
             response = request.call(
                 "CreateSession",
@@ -1774,7 +1823,7 @@ class TestModelPortals:
         daemon.stall = "CreateSession"
         owner = _new_bus()
         owner.set_exit_on_disconnect(False)
-        interface = xdp.get_portal_iface(owner, "Language")
+        interface = xdp.get_portal_iface(owner, LANGUAGE)
         interface.CreateSession(
             "", "language.analyze", "", dbus.Dictionary({}, signature="sv")
         )
@@ -1787,7 +1836,7 @@ class TestModelPortals:
     @pytest.mark.parametrize("close_session", [True, False])
     def test_cancel_stalled_stream(self, daemon, portals, dbus_con, close_session):
         interface, session, _, _ = _create_session(
-            dbus_con, "Language", "language.analyze"
+            dbus_con, LANGUAGE, "language.analyze"
         )
         daemon.stall = "StreamResponse"
         request = xdp.Request(dbus_con, interface)

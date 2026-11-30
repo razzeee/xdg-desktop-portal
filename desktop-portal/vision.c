@@ -13,7 +13,7 @@
 #include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
-#include "xdp-dbus.h"
+#include "xdp-dbus-experimental.h"
 #include "xdp-utils.h"
 
 typedef struct _Vision Vision;
@@ -21,7 +21,7 @@ typedef struct _VisionClass VisionClass;
 
 struct _Vision
 {
-  XdpDbusVisionSkeleton parent_instance;
+  XdpDbusVision1Skeleton parent_instance;
 
   XdpContext *context;
   XdpSessionDexStore *sessions;
@@ -29,15 +29,15 @@ struct _Vision
 
 struct _VisionClass
 {
-  XdpDbusVisionSkeletonClass parent_class;
+  XdpDbusVision1SkeletonClass parent_class;
 };
 
 GType vision_get_type (void);
 
-static void vision_iface_init (XdpDbusVisionIface *iface);
+static void vision_iface_init (XdpDbusVision1Iface *iface);
 
-G_DEFINE_TYPE_WITH_CODE (Vision, vision, XDP_DBUS_TYPE_VISION_SKELETON,
-                         G_IMPLEMENT_INTERFACE (XDP_DBUS_TYPE_VISION,
+G_DEFINE_TYPE_WITH_CODE (Vision, vision, XDP_DBUS_TYPE_VISION1_SKELETON,
+                         G_IMPLEMENT_INTERFACE (XDP_DBUS_TYPE_VISION1,
                                                 vision_iface_init))
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (Vision, g_object_unref)
@@ -77,7 +77,7 @@ static const char * const vision_depth_use_cases[] = {
 };
 
 static gboolean
-handle_vision_get_use_case_availability (XdpDbusVision        *object,
+handle_vision_get_use_case_availability (XdpDbusVision1        *object,
                                          GDBusMethodInvocation *invocation,
                                          const char            *arg_use_case,
                                          GVariant              *arg_options)
@@ -96,7 +96,7 @@ handle_vision_get_use_case_availability (XdpDbusVision        *object,
     {
       availability = model_unsupported_use_case_availability (arg_use_case);
 
-      xdp_dbus_vision_complete_get_use_case_availability (
+      xdp_dbus_vision1_complete_get_use_case_availability (
         object,
         invocation,
         availability);
@@ -113,7 +113,7 @@ handle_vision_get_use_case_availability (XdpDbusVision        *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  xdp_dbus_vision_complete_get_use_case_availability (
+  xdp_dbus_vision1_complete_get_use_case_availability (
     object,
     invocation,
     availability);
@@ -121,7 +121,7 @@ handle_vision_get_use_case_availability (XdpDbusVision        *object,
 }
 
 static gboolean
-handle_vision_create_session (XdpDbusVision        *object,
+handle_vision_create_session (XdpDbusVision1        *object,
                               GDBusMethodInvocation *invocation,
                               const char            *arg_parent_window,
                               const char            *arg_use_case,
@@ -171,7 +171,7 @@ handle_vision_create_session (XdpDbusVision        *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  xdp_dbus_vision_complete_create_session (object,
+  xdp_dbus_vision1_complete_create_session (object,
                                            invocation,
                                            model_request_get_handle (request));
 
@@ -186,7 +186,7 @@ handle_vision_create_session (XdpDbusVision        *object,
 }
 
 static gboolean
-handle_vision_prewarm (XdpDbusVision        *object,
+handle_vision_prewarm (XdpDbusVision1        *object,
                        GDBusMethodInvocation *invocation,
                        const char            *arg_session_handle,
                        GVariant              *arg_options)
@@ -222,7 +222,7 @@ handle_vision_prewarm (XdpDbusVision        *object,
     }
 
   g_autoptr(JsonObject) args = json_object_new ();
-  xdp_dbus_vision_complete_prewarm (object,
+  xdp_dbus_vision1_complete_prewarm (object,
                                     invocation,
                                     model_request_get_handle (request));
   model_request_run (request, session, "Prewarm", args);
@@ -244,7 +244,7 @@ vision_stream_args (ModelRequest *request,
 }
 
 static gboolean
-handle_vision_stream_describe (XdpDbusVision        *object,
+handle_vision_stream_describe (XdpDbusVision1        *object,
                                GDBusMethodInvocation *invocation,
                                GUnixFDList           *fd_list,
                                const char            *arg_session_handle,
@@ -299,7 +299,7 @@ handle_vision_stream_describe (XdpDbusVision        *object,
     }
 
   g_autoptr(JsonObject) args = vision_stream_args (request, sealed_image, arg_instructions, options);
-  xdp_dbus_vision_complete_stream_describe (
+  xdp_dbus_vision1_complete_stream_describe (
     object,
     invocation,
     NULL,
@@ -310,7 +310,7 @@ handle_vision_stream_describe (XdpDbusVision        *object,
 }
 
 static gboolean
-handle_vision_stream_ocr (XdpDbusVision        *object,
+handle_vision_stream_ocr (XdpDbusVision1        *object,
                           GDBusMethodInvocation *invocation,
                           GUnixFDList           *fd_list,
                           const char            *arg_session_handle,
@@ -365,7 +365,7 @@ handle_vision_stream_ocr (XdpDbusVision        *object,
     }
 
   g_autoptr(JsonObject) args = vision_stream_args (request, sealed_image, arg_instructions, options);
-  xdp_dbus_vision_complete_stream_ocr (object,
+  xdp_dbus_vision1_complete_stream_ocr (object,
                                        invocation,
                                        NULL,
                                        model_request_get_handle (request));
@@ -375,7 +375,7 @@ handle_vision_stream_ocr (XdpDbusVision        *object,
 }
 
 static gboolean
-handle_vision_stream_detect (XdpDbusVision        *object,
+handle_vision_stream_detect (XdpDbusVision1        *object,
                              GDBusMethodInvocation *invocation,
                              GUnixFDList           *fd_list,
                              const char            *arg_session_handle,
@@ -430,7 +430,7 @@ handle_vision_stream_detect (XdpDbusVision        *object,
     }
 
   g_autoptr(JsonObject) args = vision_stream_args (request, sealed_image, arg_instructions, options);
-  xdp_dbus_vision_complete_stream_detect (object,
+  xdp_dbus_vision1_complete_stream_detect (object,
                                           invocation,
                                           NULL,
                                           model_request_get_handle (request));
@@ -440,7 +440,7 @@ handle_vision_stream_detect (XdpDbusVision        *object,
 }
 
 static gboolean
-handle_vision_stream_segment (XdpDbusVision        *object,
+handle_vision_stream_segment (XdpDbusVision1        *object,
                               GDBusMethodInvocation *invocation,
                               GUnixFDList           *fd_list,
                               const char            *arg_session_handle,
@@ -495,7 +495,7 @@ handle_vision_stream_segment (XdpDbusVision        *object,
     }
 
   g_autoptr(JsonObject) args = vision_stream_args (request, sealed_image, arg_instructions, options);
-  xdp_dbus_vision_complete_stream_segment (object,
+  xdp_dbus_vision1_complete_stream_segment (object,
                                            invocation,
                                            NULL,
                                            model_request_get_handle (request));
@@ -505,7 +505,7 @@ handle_vision_stream_segment (XdpDbusVision        *object,
 }
 
 static gboolean
-handle_vision_stream_depth (XdpDbusVision        *object,
+handle_vision_stream_depth (XdpDbusVision1        *object,
                             GDBusMethodInvocation *invocation,
                             GUnixFDList           *fd_list,
                             const char            *arg_session_handle,
@@ -560,7 +560,7 @@ handle_vision_stream_depth (XdpDbusVision        *object,
     }
 
   g_autoptr(JsonObject) args = vision_stream_args (request, sealed_image, arg_instructions, options);
-  xdp_dbus_vision_complete_stream_depth (object,
+  xdp_dbus_vision1_complete_stream_depth (object,
                                          invocation,
                                          NULL,
                                          model_request_get_handle (request));
@@ -570,7 +570,7 @@ handle_vision_stream_depth (XdpDbusVision        *object,
 }
 
 static void
-vision_iface_init (XdpDbusVisionIface *iface)
+vision_iface_init (XdpDbusVision1Iface *iface)
 {
   iface->handle_get_use_case_availability = handle_vision_get_use_case_availability;
   iface->handle_create_session = handle_vision_create_session;
@@ -614,7 +614,7 @@ vision_new (XdpContext *context)
   vision = g_object_new (vision_get_type (), NULL);
   vision->context = context;
 
-  xdp_dbus_vision_set_version (XDP_DBUS_VISION (vision), 1);
+  xdp_dbus_vision1_set_version (XDP_DBUS_VISION1 (vision), 1);
 
   return vision;
 }
@@ -622,7 +622,12 @@ vision_new (XdpContext *context)
 void
 init_vision (XdpContext *context)
 {
-  g_autoptr(Vision) vision = vision_new (context);
+  g_autoptr(Vision) vision = NULL;
+
+  if (!xdp_context_is_experimental_portal_enabled (context, "Vision1"))
+    return;
+
+  vision = vision_new (context);
   xdp_context_take_and_export_portal (
     context,
     G_DBUS_INTERFACE_SKELETON (g_steal_pointer (&vision)),

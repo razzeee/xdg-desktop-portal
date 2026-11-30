@@ -6,8 +6,12 @@
 
 <node name="/" xmlns:doc="http://www.freedesktop.org/dbus/1.0/doc.dtd">
   <!--
-      org.freedesktop.portal.Vision:
+      org.freedesktop.portal.experimental.Vision1:
       @short_description: Portal for local vision model tasks
+
+      **Interface**: ``org.freedesktop.portal.experimental.Vision1``
+
+      **Version**: Experimental 🧪
 
       Supported use-cases are ``vision.describe``, ``vision.ocr``,
       ``vision.detect``, ``vision.segment``, and ``vision.depth``.
@@ -27,18 +31,19 @@
       sent only to the caller that owns the request and are correlated by
       ``request_handle``.
 
-      This documentation describes version 1 of this interface.
+      To enable this :doc:`experimental portal <experimental-portals>`, include
+      ``Vision1`` in ``XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL``.
 
       Entitlements
       ~~~~~~~~~~~~
 
-      ``org.freedesktop.portal.Vision`` · version 1
+      ``org.freedesktop.portal.experimental.Vision1`` · version 1
         Gates general access to the Vision portal.
 
       See :doc:`entitlements` for general information about the
       entitlement system.
   -->
-  <interface name="org.freedesktop.portal.Vision">
+  <interface name="org.freedesktop.portal.experimental.Vision1">
     <!--
         GetUseCaseAvailability:
         @use_case: One of the supported ``vision.*`` task tokens

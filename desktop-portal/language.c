@@ -13,7 +13,7 @@
 #include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
-#include "xdp-dbus.h"
+#include "xdp-dbus-experimental.h"
 #include "xdp-utils.h"
 
 typedef struct _Language Language;
@@ -21,7 +21,7 @@ typedef struct _LanguageClass LanguageClass;
 
 struct _Language
 {
-  XdpDbusLanguageSkeleton parent_instance;
+  XdpDbusLanguage1Skeleton parent_instance;
 
   XdpContext *context;
   XdpSessionDexStore *sessions;
@@ -29,15 +29,15 @@ struct _Language
 
 struct _LanguageClass
 {
-  XdpDbusLanguageSkeletonClass parent_class;
+  XdpDbusLanguage1SkeletonClass parent_class;
 };
 
 GType language_get_type (void);
 
-static void language_iface_init (XdpDbusLanguageIface *iface);
+static void language_iface_init (XdpDbusLanguage1Iface *iface);
 
-G_DEFINE_TYPE_WITH_CODE (Language, language, XDP_DBUS_TYPE_LANGUAGE_SKELETON,
-                         G_IMPLEMENT_INTERFACE (XDP_DBUS_TYPE_LANGUAGE,
+G_DEFINE_TYPE_WITH_CODE (Language, language, XDP_DBUS_TYPE_LANGUAGE1_SKELETON,
+                         G_IMPLEMENT_INTERFACE (XDP_DBUS_TYPE_LANGUAGE1,
                                                 language_iface_init))
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (Language, g_object_unref)
@@ -69,7 +69,7 @@ static const char * const language_embed_use_cases[] = {
 };
 
 static gboolean
-handle_language_get_use_case_availability (XdpDbusLanguage       *object,
+handle_language_get_use_case_availability (XdpDbusLanguage1      *object,
                                            GDBusMethodInvocation *invocation,
                                            const char            *arg_use_case,
                                            GVariant              *arg_options)
@@ -88,7 +88,7 @@ handle_language_get_use_case_availability (XdpDbusLanguage       *object,
     {
       availability = model_unsupported_use_case_availability (arg_use_case);
 
-      xdp_dbus_language_complete_get_use_case_availability (
+      xdp_dbus_language1_complete_get_use_case_availability (
         object,
         invocation,
         availability);
@@ -105,7 +105,7 @@ handle_language_get_use_case_availability (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  xdp_dbus_language_complete_get_use_case_availability (
+  xdp_dbus_language1_complete_get_use_case_availability (
     object,
     invocation,
     availability);
@@ -113,7 +113,7 @@ handle_language_get_use_case_availability (XdpDbusLanguage       *object,
 }
 
 static gboolean
-handle_language_create_session (XdpDbusLanguage       *object,
+handle_language_create_session (XdpDbusLanguage1      *object,
                                 GDBusMethodInvocation *invocation,
                                 const char            *arg_parent_window,
                                 const char            *arg_use_case,
@@ -163,7 +163,7 @@ handle_language_create_session (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  xdp_dbus_language_complete_create_session (object,
+  xdp_dbus_language1_complete_create_session (object,
                                              invocation,
                                              model_request_get_handle (request));
 
@@ -178,7 +178,7 @@ handle_language_create_session (XdpDbusLanguage       *object,
 }
 
 static gboolean
-handle_language_prewarm (XdpDbusLanguage       *object,
+handle_language_prewarm (XdpDbusLanguage1      *object,
                          GDBusMethodInvocation *invocation,
                          const char            *arg_session_handle,
                          GVariant              *arg_options)
@@ -214,7 +214,7 @@ handle_language_prewarm (XdpDbusLanguage       *object,
     }
 
   g_autoptr(JsonObject) args = json_object_new ();
-  xdp_dbus_language_complete_prewarm (object,
+  xdp_dbus_language1_complete_prewarm (object,
                                       invocation,
                                       model_request_get_handle (request));
   model_request_run (request, session, "Prewarm", args);
@@ -223,7 +223,7 @@ handle_language_prewarm (XdpDbusLanguage       *object,
 }
 
 static gboolean
-handle_language_get_reasoning_capabilities (XdpDbusLanguage       *object,
+handle_language_get_reasoning_capabilities (XdpDbusLanguage1      *object,
                                             GDBusMethodInvocation *invocation,
                                             const char            *arg_session_handle,
                                             GVariant              *arg_options)
@@ -254,20 +254,20 @@ handle_language_get_reasoning_capabilities (XdpDbusLanguage       *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
   g_autoptr(JsonObject) args = json_object_new ();
-  xdp_dbus_language_complete_get_reasoning_capabilities (object, invocation,
+  xdp_dbus_language1_complete_get_reasoning_capabilities (object, invocation,
                                                         model_request_get_handle (request));
   model_request_run (request, session, "GetReasoningCapabilities", args);
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
 
 static gboolean
-handle_language_measure_request (XdpDbusLanguage       *object,
+handle_language_measure_request (XdpDbusLanguage1      *object,
                                  GDBusMethodInvocation *invocation,
                                  GUnixFDList           *fd_list,
                                  const char            *arg_session_handle,
                                  const char            *arg_input_json,
                                  GVariant              *arg_media_fds,
-                                 gboolean               arg_guided,
+                                 gboolean              arg_guided,
                                  GVariant              *arg_fields,
                                  GVariant              *arg_tools,
                                  GVariant              *arg_options)
@@ -329,7 +329,7 @@ handle_language_measure_request (XdpDbusLanguage       *object,
   json_object_set_member (args, "options", json_gvariant_serialize (options));
   model_request_set_media_paths (request, args, sealed_fds);
   model_set_guided_arguments (args, arg_fields, arg_tools, NULL);
-  xdp_dbus_language_complete_measure_request (object, invocation, NULL,
+  xdp_dbus_language1_complete_measure_request (object, invocation, NULL,
                                               model_request_get_handle (request));
   model_request_run (request, session, "MeasureRequest", args);
 
@@ -337,7 +337,7 @@ handle_language_measure_request (XdpDbusLanguage       *object,
 }
 
 static gboolean
-handle_language_stream_response (XdpDbusLanguage       *object,
+handle_language_stream_response (XdpDbusLanguage1      *object,
                                  GDBusMethodInvocation *invocation,
                                  GUnixFDList           *fd_list,
                                  const char            *arg_session_handle,
@@ -395,7 +395,7 @@ handle_language_stream_response (XdpDbusLanguage       *object,
   json_object_set_member (args, "options", json_gvariant_serialize (options));
   model_request_set_media_paths (request, args, sealed_fds);
   json_object_set_string_member (args, "input_json", arg_input_json);
-  xdp_dbus_language_complete_stream_response (
+  xdp_dbus_language1_complete_stream_response (
     object,
     invocation,
     NULL,
@@ -406,7 +406,7 @@ handle_language_stream_response (XdpDbusLanguage       *object,
 }
 
 static gboolean
-handle_language_stream_respond_guided (XdpDbusLanguage       *object,
+handle_language_stream_respond_guided (XdpDbusLanguage1      *object,
                                        GDBusMethodInvocation *invocation,
                                        GUnixFDList           *fd_list,
                                        const char            *arg_session_handle,
@@ -467,7 +467,7 @@ handle_language_stream_respond_guided (XdpDbusLanguage       *object,
   model_request_set_media_paths (request, args, sealed_fds);
   json_object_set_string_member (args, "prompt", arg_prompt);
   model_set_guided_arguments (args, arg_fields, arg_tools, NULL);
-  xdp_dbus_language_complete_stream_respond_guided (
+  xdp_dbus_language1_complete_stream_respond_guided (
     object,
     invocation,
     NULL,
@@ -479,7 +479,7 @@ handle_language_stream_respond_guided (XdpDbusLanguage       *object,
 
 static gboolean
 handle_language_stream_submit_tool_results_guided (
-  XdpDbusLanguage       *object,
+  XdpDbusLanguage1       *object,
   GDBusMethodInvocation *invocation,
   GUnixFDList           *fd_list,
   const char            *arg_session_handle,
@@ -542,7 +542,7 @@ handle_language_stream_submit_tool_results_guided (
   model_request_set_media_paths (request, args, sealed_fds);
   json_object_set_string_member (args, "prompt", arg_prompt);
   model_set_guided_arguments (args, arg_fields, arg_tools, arg_results);
-  xdp_dbus_language_complete_stream_submit_tool_results_guided (
+  xdp_dbus_language1_complete_stream_submit_tool_results_guided (
     object,
     invocation,
     NULL,
@@ -553,7 +553,7 @@ handle_language_stream_submit_tool_results_guided (
 }
 
 static gboolean
-handle_language_stream_embed (XdpDbusLanguage       *object,
+handle_language_stream_embed (XdpDbusLanguage1      *object,
                               GDBusMethodInvocation *invocation,
                               const char            *arg_session_handle,
                               const char            *arg_text,
@@ -600,7 +600,7 @@ handle_language_stream_embed (XdpDbusLanguage       *object,
   g_autoptr(JsonObject) args = json_object_new ();
   json_object_set_object_member (args, "options", g_steal_pointer (&options));
   json_object_set_string_member (args, "text", arg_text);
-  xdp_dbus_language_complete_stream_embed (object,
+  xdp_dbus_language1_complete_stream_embed (object,
                                            invocation,
                                            model_request_get_handle (request));
   model_request_run (request, session, "StreamEmbed", args);
@@ -609,7 +609,7 @@ handle_language_stream_embed (XdpDbusLanguage       *object,
 }
 
 static void
-language_iface_init (XdpDbusLanguageIface *iface)
+language_iface_init (XdpDbusLanguage1Iface *iface)
 {
   iface->handle_get_use_case_availability = handle_language_get_use_case_availability;
   iface->handle_create_session = handle_language_create_session;
@@ -654,7 +654,7 @@ language_new (XdpContext *context)
   language->context = context;
   language->sessions = model_session_store_new ();
 
-  xdp_dbus_language_set_version (XDP_DBUS_LANGUAGE (language), 1);
+  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 1);
 
   return language;
 }
@@ -662,7 +662,12 @@ language_new (XdpContext *context)
 void
 init_language (XdpContext *context)
 {
-  g_autoptr(Language) language = language_new (context);
+  g_autoptr(Language) language = NULL;
+
+  if (!xdp_context_is_experimental_portal_enabled (context, "Language1"))
+    return;
+
+  language = language_new (context);
   xdp_context_take_and_export_portal (
     context,
     G_DBUS_INTERFACE_SKELETON (g_steal_pointer (&language)),

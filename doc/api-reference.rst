@@ -46,7 +46,6 @@ replacement will be documented in :doc:`org.freedesktop.host.portal.Registry
    doc-org.freedesktop.portal.GlobalShortcuts.rst
    doc-org.freedesktop.portal.Inhibit.rst
    doc-org.freedesktop.portal.InputCapture.rst
-   doc-org.freedesktop.portal.Language.rst
    doc-org.freedesktop.portal.Location.rst
    doc-org.freedesktop.portal.MemoryMonitor.rst
    doc-org.freedesktop.portal.NetworkMonitor.rst
@@ -63,9 +62,10 @@ replacement will be documented in :doc:`org.freedesktop.host.portal.Registry
    doc-org.freedesktop.portal.Secret.rst
    doc-org.freedesktop.portal.Session.rst
    doc-org.freedesktop.portal.Settings.rst
-   doc-org.freedesktop.portal.SpokenLanguage.rst
    doc-org.freedesktop.portal.Trash.rst
    doc-org.freedesktop.portal.Usb.rst
-   doc-org.freedesktop.portal.Vision.rst
    doc-org.freedesktop.portal.Wallpaper.rst
    doc-org.freedesktop.portal.experimental.Credential.rst
+   doc-org.freedesktop.portal.experimental.Language1.rst
+   doc-org.freedesktop.portal.experimental.SpokenLanguage1.rst
+   doc-org.freedesktop.portal.experimental.Vision1.rst
