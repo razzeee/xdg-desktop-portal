@@ -973,6 +973,8 @@ model_request_emit_error (ModelRequest *request,
   remote_error = g_dbus_error_get_remote_error (public_error);
   if (remote_error)
     g_dbus_error_strip_remote_error (public_error);
+  else if (public_error->domain == XDG_DESKTOP_PORTAL_ERROR)
+    remote_error = g_dbus_error_encode_gerror (public_error);
 
   g_variant_builder_add (&results,
                          "{sv}",
@@ -1250,17 +1252,7 @@ model_session_open (ModelSession *session, ModelRequest *request,
       return FALSE;
     }
   if (error)
-    {
-      g_autofree char *name = g_dbus_error_get_remote_error (error);
-      if (g_strcmp0 (name, "aileron.Inference.PermissionDenied") == 0)
-        {
-          g_autofree char *message = g_strdup_printf ("%s: permission denied for %s / %s",
-                                                       name, app, session->use_case);
-          g_clear_error (&error);
-          error = g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.AccessDenied", message);
-        }
-      model_request_emit_error (request, error);
-    }
+    model_request_emit_error (request, error);
   return error == NULL;
 }
 

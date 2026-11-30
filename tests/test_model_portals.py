@@ -345,6 +345,7 @@ class TestModelPortals:
         finally:
             os.close(fd)
         assert result.response == 2
+        assert result.results["error_name"] == "org.freedesktop.portal.Error.NotAllowed"
         assert not daemon.calls["EnableImageInput"]
         assert not daemon.calls["MeasureRequest"]
         assert not daemon.media
