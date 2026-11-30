@@ -807,7 +807,7 @@ class TestModelPortals:
     def test_language_image_denial_precedes_media_dispatch(
         self, daemon, portals, dbus_con, xdp_bin_path
     ):
-        interface, session, _, _ = _create_session(dbus_con, "Language", "language.summarize")
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.summarize")
         daemon.prompt = True
         dialog = xdp_bin_path / "zenity"
         dialog.write_text("#!/bin/sh\necho Deny\n")
