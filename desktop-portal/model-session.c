@@ -1138,6 +1138,7 @@ authorize_session (ModelRequest *request, const char *parent, const char *use_ca
   g_autofree char *key = NULL;
   g_autoptr(DexPromise) finished = NULL;
   gboolean allowed = FALSE;
+  gboolean retry = FALSE;
   DexFuture *closed = DEX_FUTURE (request->closed);
   g_autofree char *name = NULL;
   g_autofree char *capability = NULL;
@@ -1183,23 +1184,19 @@ authorize_session (ModelRequest *request, const char *parent, const char *use_ca
   if (json_object_has_member (current, "allowed"))
     {
       /* Retry against the daemon's current decision, including denials. */
-      allowed = TRUE;
+      retry = TRUE;
       goto release;
     }
   decided = prompt_permission (request, parent, capability, use_case, &allowed, error);
   if (!decided || request->closed_seen)
-    {
-      allowed = FALSE;
-      goto release;
-    }
+    goto release;
 
   json_object_set_boolean_member (lookup, "allowed", allowed);
   json_object_set_boolean_member (lookup, "only_if_unset", TRUE);
   deadline = dex_future_first (dex_ref (closed), dex_timeout_new_seconds (30), NULL);
   saved = model_varlink_unary ("aileron.Permissions.SetAppPermission", lookup, deadline, error);
-  if (!saved || request->closed_seen)
-    allowed = FALSE;
-  if (!allowed && !*error)
+  retry = saved && !request->closed_seen && allowed;
+  if (!retry && !*error)
     g_dbus_error_set_dbus_error (error, "aileron.Inference.PermissionDenied",
                                  "aileron.Inference.PermissionDenied", NULL);
 release:
@@ -1210,11 +1207,11 @@ done:
     dex_promise_resolve_boolean (finished, FALSE);
   else if (*error)
     dex_promise_reject (finished, g_error_copy (*error));
-  else if (!allowed)
+  else if (!retry)
     dex_promise_reject (finished, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Permission request closed"));
   else
     dex_promise_resolve_boolean (finished, TRUE);
-  return allowed;
+  return retry;
 }
 
 gboolean
