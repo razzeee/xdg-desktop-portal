@@ -6,9 +6,13 @@
 
 #include "model-session.h"
 
+#include <unistd.h>
+
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
+#include <glib/gi18n.h>
 
+#include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
 #include "xdp-utils.h"
@@ -22,16 +26,17 @@ struct _ModelSession
 
   XdpSessionDex *session;
   char *use_case;
+  char *daemon_id;
+  DexLimiter *inference_slot;
+  gboolean synthesizing;
+  DexFuture *cancelling;
+  gint64 last_request_number;
+  int64_t cancelled_request_number;
+  gboolean retry_cancel;
+  DexFuture *ending;
 };
 
 G_DEFINE_FINAL_TYPE (ModelSession, model_session, G_TYPE_OBJECT)
-
-typedef struct
-{
-  gatomicrefcount ref_count;
-  GPtrArray *sealed_fds;
-  GUnixFDList *sealed_fd_list;
-} ModelRequestResources;
 
 struct _ModelRequest
 {
@@ -39,25 +44,150 @@ struct _ModelRequest
   XdpRequestDex *request;
   XdpAppInfo *app_info;
   GDBusInterfaceSkeleton *portal;
-  GDBusProxy *impl;
   XdpSessionDex *session;
   char *session_handle;
-  GArray *signal_handlers;
-  DexPromise *terminal;
   DexPromise *closed;
-  ModelRequestResources *resources;
-  GVariant *results;
+  ModelSession *active_session; /* borrowed while the method fiber is running */
   gulong request_closed_handler;
   gulong session_closed_handler;
-  gboolean terminal_seen;
-  gboolean stream_terminal_seen;
-  gboolean expect_results;
+  DexLimiter *session_slot;
+  DexLimiter *worker_slot;
+  DexLimiter *background_slot;
+  gboolean has_media;
+  gboolean awaiting_unary_reply;
   gboolean closed_seen;
   gboolean request_closed_seen;
   gboolean session_closed_seen;
 };
 
 static gboolean model_request_is_exported (ModelRequest *request);
+
+static DexLimiter *
+data_workers (void)
+{
+  static DexLimiter *workers;
+  if (!workers)
+    workers = dex_limiter_new (16);
+  return workers;
+}
+
+typedef struct {
+  char *method;
+  char *session_id;
+  gint64 request_number;
+} ControlCall;
+
+static DexLimiter *control_workers;
+
+static void
+control_call_free (ControlCall *call)
+{
+  g_free (call->method);
+  g_free (call->session_id);
+  g_free (call);
+}
+
+/* The public adapter reported transport and private protocol failures as
+ * org.freedesktop.DBus.Error.Failed, retaining the diagnostic in the text. */
+static GError *
+public_model_error (const GError *error)
+{
+  g_autoptr(GError) copy = g_error_copy (error);
+  g_autofree char *name = g_dbus_error_get_remote_error (copy);
+
+  if (name && (g_str_has_prefix (name, "aileron.") ||
+               g_str_has_prefix (name, "org.varlink.")))
+    {
+      g_dbus_error_strip_remote_error (copy);
+      if (!g_str_has_prefix (copy->message, name))
+        g_prefix_error (&copy, "%s: ", name);
+    }
+  else if (name || copy->domain == XDG_DESKTOP_PORTAL_ERROR || copy->domain == G_DBUS_ERROR)
+    return g_steal_pointer (&copy);
+
+  return g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.Failed", copy->message);
+}
+
+static DexFuture *
+control_call (gpointer data)
+{
+  ControlCall *call = data;
+  g_autoptr(JsonObject) args = json_object_new ();
+  g_autoptr(DexFuture) timeout = dex_timeout_new_seconds (5);
+  g_autoptr(GError) error = NULL;
+  json_object_set_string_member (args, "session_id", call->session_id);
+  if (call->request_number)
+    json_object_set_int_member (args, "request_number", call->request_number);
+  g_autoptr(JsonObject) reply = model_varlink_unary (call->method, args, timeout, &error);
+  if (!reply)
+    {
+      g_autofree char *name = g_dbus_error_get_remote_error (error);
+      if (g_str_equal (call->method, "aileron.Inference.EndSession") &&
+          g_strcmp0 (name, "aileron.Inference.SessionNotFound") == 0)
+        return dex_future_new_true ();
+      g_warning ("%s: %s", call->method, error->message);
+      return dex_future_new_for_error (public_model_error (error));
+    }
+  return dex_future_new_true ();
+}
+
+static DexFuture *
+send_control (const char *method, const char *id, gint64 request_number)
+{
+  if (!control_workers)
+    control_workers = dex_limiter_new (4);
+  ControlCall *call = g_new0 (ControlCall, 1);
+  call->request_number = request_number;
+  call->method = g_strdup (method);
+  call->session_id = g_strdup (id);
+  return dex_limiter_run (control_workers, NULL, 0, control_call, call, (GDestroyNotify) control_call_free);
+}
+
+static DexFuture *
+cancel_daemon_request (ModelSession *session)
+{
+  int64_t number = session->cancelled_request_number;
+  const char *method = number == 0
+    ? "aileron.Inference.CancelActiveRequest"
+    : "aileron.Inference.CancelRequest";
+
+  return send_control (method, session->daemon_id, number);
+}
+
+void
+model_session_drain_control_calls (void)
+{
+  if (control_workers == NULL)
+    return;
+  g_autoptr(DexFuture) drained = dex_future_first (
+    dex_limiter_close_after_drain (control_workers), dex_timeout_new_seconds (5), NULL);
+  while (dex_future_is_pending (drained))
+    g_main_context_iteration (NULL, TRUE);
+  g_clear_pointer (&control_workers, dex_unref);
+}
+
+static DexFuture *
+end_session_call (gpointer data)
+{
+  ModelSession *session = data;
+  if (!session->daemon_id)
+    return dex_future_new_true ();
+  if (session->ending && dex_future_is_rejected (session->ending))
+    g_clear_pointer (&session->ending, dex_unref);
+  if (!session->ending)
+    session->ending = send_control ("aileron.Inference.EndSession", session->daemon_id, 0);
+  return dex_ref (session->ending);
+}
+
+static void
+end_session (ModelSession *session)
+{
+  if (session->daemon_id)
+    {
+      dex_future_disown (end_session_call (session));
+      g_clear_pointer (&session->daemon_id, g_free);
+    }
+}
 
 static gboolean
 validate_execution_mode (const char  *key,
@@ -120,7 +250,13 @@ model_session_dispose (GObject *object)
   ModelSession *session = MODEL_SESSION (object);
 
   if (session->session != NULL)
-    xdp_session_dex_close (session->session);
+    {
+      xdp_session_dex_set_close_func (session->session, NULL, NULL);
+      xdp_session_dex_close (session->session);
+    }
+  end_session (session);
+  g_clear_pointer (&session->ending, dex_unref);
+  g_clear_pointer (&session->cancelling, dex_unref);
   g_clear_object (&session->session);
 
   G_OBJECT_CLASS (model_session_parent_class)->dispose (object);
@@ -132,6 +268,8 @@ model_session_finalize (GObject *object)
   ModelSession *session = MODEL_SESSION (object);
 
   g_clear_pointer (&session->use_case, g_free);
+  g_clear_pointer (&session->daemon_id, g_free);
+  g_clear_pointer (&session->inference_slot, dex_unref);
 
   G_OBJECT_CLASS (model_session_parent_class)->finalize (object);
 }
@@ -139,6 +277,7 @@ model_session_finalize (GObject *object)
 static void
 model_session_init (ModelSession *session)
 {
+  session->inference_slot = dex_limiter_new (1);
 }
 
 static void
@@ -165,6 +304,9 @@ model_session_new (XdpSessionDex *session,
   model_session = g_object_new (MODEL_TYPE_SESSION, NULL);
   model_session->session = g_object_ref (session);
   model_session->use_case = g_strdup (use_case);
+  xdp_session_dex_set_close_func (session, end_session_call, model_session);
+  g_signal_connect_object (session, "session-closed", G_CALLBACK (end_session),
+                           model_session, G_CONNECT_SWAPPED);
 
   return model_session;
 }
@@ -173,7 +315,6 @@ ModelSession *
 model_session_create (XdpContext             *context,
                       XdpAppInfo             *app_info,
                       GDBusInterfaceSkeleton *portal,
-                      GDBusProxy             *impl,
                       const char             *use_case,
                       GVariant               *options,
                       GError                **error)
@@ -183,7 +324,7 @@ model_session_create (XdpContext             *context,
   session = dex_await_object (xdp_session_dex_new (context,
                                                    app_info,
                                                    portal,
-                                                   impl,
+                                                   NULL,
                                                    options),
                               error);
   if (session == NULL)
@@ -203,7 +344,7 @@ model_session_lookup (XdpSessionDexStore    *store,
   session = xdp_session_dex_store_lookup_session (store,
                                                   session_handle,
                                                   app_info);
-  if (session == NULL || xdp_session_dex_is_closed (session->session))
+  if (session == NULL || session->ending || xdp_session_dex_is_closed (session->session))
     {
       g_dbus_method_invocation_return_error (invocation,
                                              G_DBUS_ERROR,
@@ -249,31 +390,43 @@ model_unsupported_use_case_availability (const char *use_case)
 }
 
 GVariant *
-model_get_use_case_availability (GDBusProxy  *impl,
-                                 const char  *interface_name,
-                                 const char  *app_id,
-                                 const char  *use_case,
-                                 GError     **error)
+model_get_use_case_availability (const char *app_id,
+                                 const char *use_case,
+                                 GError    **error)
 {
-  g_autoptr(GVariant) reply = NULL;
-  GVariant *availability = NULL;
+  g_autoptr(JsonObject) args = json_object_new ();
+  g_autoptr(JsonObject) reply = NULL;
+  JsonNode *node;
+  JsonObject *availability;
+  const char *code, *reason;
 
-  reply = dex_await_variant (
-    dex_dbus_connection_call (g_dbus_proxy_get_connection (impl),
-                              g_dbus_proxy_get_name (impl),
-                              g_dbus_proxy_get_object_path (impl),
-                              interface_name,
-                              "GetUseCaseAvailability",
-                              g_variant_new ("(ss)", app_id, use_case),
-                              G_VARIANT_TYPE ("((bss))"),
-                              G_DBUS_CALL_FLAGS_NONE,
-                              30000),
-    error);
-  if (reply == NULL)
-    return NULL;
-
-  g_variant_get (reply, "(@(bss))", &availability);
-  return availability;
+  json_object_set_string_member (args, "app_id", app_id);
+  json_object_set_string_member (args, "use_case", use_case);
+  g_autoptr(GError) failure = NULL;
+  g_autoptr(DexFuture) deadline = dex_timeout_new_seconds (30);
+  if (dex_await (dex_future_first (dex_limiter_acquire (data_workers ()),
+                                   dex_ref (deadline), NULL), &failure))
+    {
+      reply = model_varlink_unary ("aileron.Inference.GetUseCaseAvailability", args, deadline, &failure);
+      dex_limiter_release (data_workers ());
+    }
+  if (!reply)
+    {
+      g_propagate_error (error, public_model_error (failure));
+      return NULL;
+    }
+  node = json_object_get_member (reply, "availability");
+  if (node && JSON_NODE_HOLDS_OBJECT (node))
+    {
+      availability = json_node_get_object (node);
+      code = json_object_get_string_member_with_default (availability, "code", NULL);
+      reason = json_object_get_string_member_with_default (availability, "reason", NULL);
+      node = json_object_get_member (availability, "is_available");
+      if (code && reason && node && json_node_get_value_type (node) == G_TYPE_BOOLEAN)
+        return g_variant_ref_sink (g_variant_new ("(bss)", json_node_get_boolean (node), code, reason));
+    }
+  g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "Invalid availability reply");
+  return NULL;
 }
 
 gboolean
@@ -394,12 +547,19 @@ model_prewarm_options_validate (GVariant  *options,
   return validate_token_option (filtered, "handle_token", error);
 }
 
-GVariant *
+static void
+set_string_option (JsonObject *object, GVariant *options, const char *key, const char *fallback)
+{
+  const char *value = fallback;
+  g_variant_lookup (options, key, "&s", &value);
+  json_object_set_string_member (object, key, value);
+}
+
+JsonObject *
 model_request_options_from_vardict (GVariant  *options,
                                     GError   **error)
 {
   g_autoptr(GVariant) filtered = NULL;
-  const char *execution_mode = "interactive";
 
   filtered = filter_options (options,
                              request_options,
@@ -408,8 +568,9 @@ model_request_options_from_vardict (GVariant  *options,
   if (filtered == NULL)
     return NULL;
 
-  g_variant_lookup (filtered, "execution_mode", "&s", &execution_mode);
-  return g_variant_ref_sink (g_variant_new ("(s)", execution_mode));
+  JsonObject *object = json_object_new ();
+  set_string_option (object, filtered, "execution_mode", "interactive");
+  return object;
 }
 
 GVariant *
@@ -433,18 +594,10 @@ model_generation_options_from_vardict (GVariant  *options,
   g_auto(GVariantDict) values = G_VARIANT_DICT_INIT (NULL);
   const char *thinking = NULL;
   const char *effort = NULL;
-  const char *response_schema = NULL;
 
   filtered = filter_options (options, allowed, G_N_ELEMENTS (allowed), error);
   if (filtered == NULL)
     return NULL;
-
-  if (g_variant_lookup (filtered, "response_schema", "&s", &response_schema) && !guided)
-    {
-      g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_NOT_SUPPORTED,
-                           "response_schema requires guided generation");
-      return NULL;
-    }
 
   g_variant_lookup (filtered, "thinking", "&s", &thinking);
   g_variant_lookup (filtered, "reasoning_effort", "&s", &effort);
@@ -461,6 +614,13 @@ model_generation_options_from_vardict (GVariant  *options,
     }
 
   g_variant_dict_init (&values, filtered);
+  if (!guided && g_variant_dict_contains (&values, "response_schema"))
+    {
+      g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_NOT_SUPPORTED,
+                           "response_schema requires guided generation");
+      return NULL;
+    }
+
   g_variant_dict_remove (&values, "handle_token");
   if (guided)
     {
@@ -474,13 +634,11 @@ model_generation_options_from_vardict (GVariant  *options,
   return g_variant_ref_sink (g_variant_dict_end (&values));
 }
 
-GVariant *
+JsonObject *
 model_speech_options_from_vardict (GVariant  *options,
                                    GError   **error)
 {
   g_autoptr(GVariant) filtered = NULL;
-  const char *source_language_hint = "";
-  const char *execution_mode = "interactive";
 
   filtered = filter_options (options,
                              speech_options,
@@ -489,22 +647,17 @@ model_speech_options_from_vardict (GVariant  *options,
   if (filtered == NULL)
     return NULL;
 
-  g_variant_lookup (filtered, "source_language_hint", "&s", &source_language_hint);
-  g_variant_lookup (filtered, "execution_mode", "&s", &execution_mode);
-
-  return g_variant_ref_sink (g_variant_new ("(ss)",
-                                            source_language_hint,
-                                            execution_mode));
+  JsonObject *object = json_object_new ();
+  set_string_option (object, filtered, "execution_mode", "interactive");
+  set_string_option (object, filtered, "source_language_hint", "");
+  return object;
 }
 
-GVariant *
+JsonObject *
 model_synthesis_options_from_vardict (GVariant  *options,
                                       GError   **error)
 {
   g_autoptr(GVariant) filtered = NULL;
-  const char *voice_id = "";
-  const char *language_hint = "";
-  const char *execution_mode = "interactive";
 
   filtered = filter_options (options,
                              synthesis_options,
@@ -513,24 +666,20 @@ model_synthesis_options_from_vardict (GVariant  *options,
   if (filtered == NULL)
     return NULL;
 
-  g_variant_lookup (filtered, "voice_id", "&s", &voice_id);
-  g_variant_lookup (filtered, "language_hint", "&s", &language_hint);
-  g_variant_lookup (filtered, "execution_mode", "&s", &execution_mode);
-
-  return g_variant_ref_sink (g_variant_new ("(sss)",
-                                            voice_id,
-                                            language_hint,
-                                            execution_mode));
+  JsonObject *object = json_object_new ();
+  set_string_option (object, filtered, "execution_mode", "interactive");
+  set_string_option (object, filtered, "voice_id", "");
+  set_string_option (object, filtered, "language_hint", "");
+  return object;
 }
 
-GVariant *
+JsonObject *
 model_segment_options_from_vardict (GVariant  *options,
                                     GError   **error)
 {
   g_autoptr(GVariant) filtered = NULL;
   g_autoptr(GVariant) point_prompts = NULL;
   g_autoptr(GVariant) box_prompts = NULL;
-  const char *execution_mode = "interactive";
 
   filtered = filter_options (options,
                              segment_options,
@@ -539,7 +688,8 @@ model_segment_options_from_vardict (GVariant  *options,
   if (filtered == NULL)
     return NULL;
 
-  g_variant_lookup (filtered, "execution_mode", "&s", &execution_mode);
+  JsonObject *object = json_object_new ();
+  set_string_option (object, filtered, "execution_mode", "interactive");
   point_prompts = g_variant_lookup_value (filtered,
                                           "point_prompts",
                                           G_VARIANT_TYPE ("a(ddb)"));
@@ -547,17 +697,11 @@ model_segment_options_from_vardict (GVariant  *options,
                                         "box_prompts",
                                         G_VARIANT_TYPE ("a(dddd)"));
 
-  if (point_prompts == NULL)
-    point_prompts = g_variant_ref_sink (
-      g_variant_new_array (G_VARIANT_TYPE ("(ddb)"), NULL, 0));
-  if (box_prompts == NULL)
-    box_prompts = g_variant_ref_sink (
-      g_variant_new_array (G_VARIANT_TYPE ("(dddd)"), NULL, 0));
-
-  return g_variant_ref_sink (g_variant_new ("(s@a(ddb)@a(dddd))",
-                                            execution_mode,
-                                            point_prompts,
-                                            box_prompts));
+  static const char *const point_keys[] = {"x", "y", "positive"};
+  static const char *const box_keys[] = {"x", "y", "width", "height"};
+  json_object_set_array_member (object, "points", model_records_to_json (point_prompts, point_keys, G_N_ELEMENTS (point_keys)));
+  json_object_set_array_member (object, "boxes", model_records_to_json (box_prompts, box_keys, G_N_ELEMENTS (box_keys)));
+  return object;
 }
 
 static void
@@ -571,94 +715,37 @@ set_invalid_fd_error (GError  **error,
                cause->message);
 }
 
-gboolean
-model_seal_fd (GVariant      *handle,
-               GUnixFDList   *fd_list,
-               GVariant     **sealed_handle_out,
-               GUnixFDList  **sealed_fd_list_out,
-               XdpSealedFd  **sealed_fd_out,
-               GError       **error)
+XdpSealedFd *
+model_seal_fd (GVariant *handle, GUnixFDList *fd_list, GError **error)
 {
   g_autoptr(GError) local_error = NULL;
-  g_autoptr(GUnixFDList) sealed_fd_list = g_unix_fd_list_new ();
-  g_autoptr(XdpSealedFd) sealed_fd = NULL;
-  g_autoptr(GVariant) sealed_handle = NULL;
-  int fd_index;
-
-  sealed_fd = xdp_sealed_fd_new_from_handle (handle, fd_list, &local_error);
-  if (sealed_fd == NULL)
-    {
-      set_invalid_fd_error (error, local_error);
-      return FALSE;
-    }
-
-  fd_index = g_unix_fd_list_append (sealed_fd_list,
-                                    xdp_sealed_fd_get_fd (sealed_fd),
-                                    &local_error);
-  if (fd_index == -1)
-    {
-      set_invalid_fd_error (error, local_error);
-      return FALSE;
-    }
-
-  sealed_handle = g_variant_ref_sink (g_variant_new_handle (fd_index));
-  *sealed_handle_out = g_steal_pointer (&sealed_handle);
-  *sealed_fd_list_out = g_steal_pointer (&sealed_fd_list);
-  *sealed_fd_out = g_steal_pointer (&sealed_fd);
-  return TRUE;
+  XdpSealedFd *fd = xdp_sealed_fd_new_from_handle (handle, fd_list, &local_error);
+  if (!fd)
+    set_invalid_fd_error (error, local_error);
+  return fd;
 }
 
-gboolean
-model_seal_fds (GVariant      *handles,
-                GUnixFDList   *fd_list,
-                GVariant     **sealed_handles_out,
-                GUnixFDList  **sealed_fd_list_out,
-                GPtrArray    **sealed_fds_out,
-                GError       **error)
+GPtrArray *
+model_seal_fds (GVariant *handles, GUnixFDList *fd_list, GError **error)
 {
-  g_autoptr(GError) local_error = NULL;
-  g_autoptr(GUnixFDList) sealed_fd_list = g_unix_fd_list_new ();
-  g_autoptr(GPtrArray) sealed_fds =
-    g_ptr_array_new_with_free_func (g_object_unref);
-  g_auto(GVariantBuilder) builder =
-    G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE ("ah"));
-  GVariantIter iter;
-  gint32 handle;
-
-  g_variant_iter_init (&iter, handles);
-  while (g_variant_iter_next (&iter, "h", &handle))
+  g_autoptr(GPtrArray) fds = g_ptr_array_new_with_free_func (g_object_unref);
+  for (size_t i = 0; i < g_variant_n_children (handles); i++)
     {
-      g_autoptr(GVariant) handle_variant = NULL;
-      g_autoptr(XdpSealedFd) sealed_fd = NULL;
-      int fd_index;
-
-      handle_variant = g_variant_ref_sink (g_variant_new_handle (handle));
-      sealed_fd = xdp_sealed_fd_new_from_handle (handle_variant,
-                                                 fd_list,
-                                                 &local_error);
-      if (sealed_fd == NULL)
-        {
-          set_invalid_fd_error (error, local_error);
-          return FALSE;
-        }
-
-      fd_index = g_unix_fd_list_append (sealed_fd_list,
-                                        xdp_sealed_fd_get_fd (sealed_fd),
-                                        &local_error);
-      if (fd_index == -1)
-        {
-          set_invalid_fd_error (error, local_error);
-          return FALSE;
-        }
-
-      g_variant_builder_add (&builder, "h", fd_index);
-      g_ptr_array_add (sealed_fds, g_steal_pointer (&sealed_fd));
+      g_autoptr(GVariant) handle = g_variant_get_child_value (handles, i);
+      XdpSealedFd *fd = model_seal_fd (handle, fd_list, error);
+      if (!fd)
+        return NULL;
+      g_ptr_array_add (fds, fd);
     }
+  return g_steal_pointer (&fds);
+}
 
-  *sealed_handles_out = g_variant_ref_sink (g_variant_builder_end (&builder));
-  *sealed_fd_list_out = g_steal_pointer (&sealed_fd_list);
-  *sealed_fds_out = g_steal_pointer (&sealed_fds);
-  return TRUE;
+static void
+release_worker_slots (ModelRequest *request)
+{
+  g_clear_pointer (&request->session_slot, dex_limiter_release);
+  g_clear_pointer (&request->worker_slot, dex_limiter_release);
+  g_clear_pointer (&request->background_slot, dex_limiter_release);
 }
 
 static void
@@ -674,17 +761,34 @@ model_request_on_closed (GObject      *object,
     return;
 
   request->closed_seen = TRUE;
+  if (request->request_closed_seen && request->active_session &&
+      request->active_session->daemon_id)
+    {
+      ModelSession *session = request->active_session;
+      session->cancelled_request_number = request->awaiting_unary_reply
+        ? 0 : session->last_request_number;
+      g_clear_pointer (&session->cancelling, dex_unref);
+      session->cancelling = cancel_daemon_request (session);
+      dex_future_disown (dex_ref (session->cancelling));
+    }
+  if (!request->awaiting_unary_reply)
+    release_worker_slots (request);
   dex_promise_reject (request->closed,
                       g_error_new_literal (XDG_DESKTOP_PORTAL_ERROR,
                                            XDG_DESKTOP_PORTAL_ERROR_CANCELLED,
                                            "Request closed"));
+  if (request->session_closed_seen && !request->request_closed_seen)
+    {
+      g_autoptr(GError) error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                     "Session closed");
+      model_request_emit_error (request, error);
+    }
 }
 
 ModelRequest *
 model_request_new (XdpContext             *context,
                    XdpAppInfo             *app_info,
                    GDBusInterfaceSkeleton *portal,
-                   GDBusProxy             *impl,
                    XdpSessionDex          *session,
                    GVariant               *options,
                    GError                **error)
@@ -704,7 +808,7 @@ model_request_new (XdpContext             *context,
   request = dex_await_object (xdp_request_dex_new (context,
                                                    app_info,
                                                    portal,
-                                                   impl,
+                                                   NULL,
                                                    options),
                               error);
   if (request == NULL)
@@ -718,12 +822,9 @@ model_request_new (XdpContext             *context,
   model_request->request = g_steal_pointer (&request);
   model_request->app_info = g_object_ref (app_info);
   model_request->portal = g_object_ref (portal);
-  model_request->impl = g_object_ref (impl);
   model_request->session = g_object_ref (session);
   model_request->session_handle =
     g_strdup (xdp_session_dex_get_object_path (session));
-  model_request->signal_handlers = g_array_new (FALSE, FALSE, sizeof (gulong));
-  model_request->terminal = dex_promise_new ();
   model_request->closed = dex_promise_new ();
   model_request->request_closed_handler =
     g_signal_connect (model_request->request,
@@ -750,62 +851,21 @@ model_request_new (XdpContext             *context,
   return model_request;
 }
 
-static ModelRequestResources *
-model_request_resources_new (void)
-{
-  ModelRequestResources *resources;
-
-  resources = g_new0 (ModelRequestResources, 1);
-  g_atomic_ref_count_init (&resources->ref_count);
-  return resources;
-}
-
-static ModelRequestResources *
-model_request_resources_ref (ModelRequestResources *resources)
-{
-  g_atomic_ref_count_inc (&resources->ref_count);
-  return resources;
-}
-
-static void
-model_request_resources_unref (ModelRequestResources *resources)
-{
-  if (!g_atomic_ref_count_dec (&resources->ref_count))
-    return;
-
-  g_clear_pointer (&resources->sealed_fds, g_ptr_array_unref);
-  g_clear_object (&resources->sealed_fd_list);
-  g_free (resources);
-}
-
 void
 model_request_free (ModelRequest *request)
 {
   if (request == NULL)
     return;
 
-  for (size_t i = 0; i < request->signal_handlers->len; i++)
-    {
-      gulong handler_id = g_array_index (request->signal_handlers, gulong, i);
-
-      if (g_signal_handler_is_connected (request->impl, handler_id))
-        g_signal_handler_disconnect (request->impl, handler_id);
-    }
-
   g_clear_signal_handler (&request->request_closed_handler, request->request);
   g_clear_signal_handler (&request->session_closed_handler, request->session);
   xdp_request_dex_close (request->request);
 
-  g_clear_pointer (&request->signal_handlers, g_array_unref);
-  g_clear_pointer (&request->terminal, dex_unref);
   g_clear_pointer (&request->closed, dex_unref);
-  g_clear_pointer (&request->resources, model_request_resources_unref);
-  g_clear_pointer (&request->results, g_variant_unref);
   g_clear_object (&request->request);
   g_clear_object (&request->session);
   g_clear_object (&request->app_info);
   g_clear_object (&request->portal);
-  g_clear_object (&request->impl);
   g_clear_pointer (&request->session_handle, g_free);
   g_free (request);
 }
@@ -829,33 +889,6 @@ model_request_is_exported (ModelRequest *request)
            G_DBUS_INTERFACE_SKELETON (request->request)) != NULL;
 }
 
-gboolean
-model_request_matches (ModelRequest *request,
-                       const char   *request_handle,
-                       const char   *session_handle)
-{
-  return !request->stream_terminal_seen &&
-         !request->closed_seen &&
-         model_request_is_exported (request) &&
-         !xdp_session_dex_is_closed (request->session) &&
-         g_str_equal (model_request_get_handle (request), request_handle) &&
-         g_str_equal (request->session_handle, session_handle);
-}
-
-void
-model_request_connect_signal (ModelRequest *request,
-                              const char   *detailed_signal,
-                              GCallback     callback)
-{
-  gulong handler_id;
-
-  handler_id = g_signal_connect (request->impl,
-                                 detailed_signal,
-                                 callback,
-                                 request);
-  g_array_append_val (request->signal_handlers, handler_id);
-}
-
 void
 model_request_emit_signal (ModelRequest *request,
                            const char   *signal_name,
@@ -865,7 +898,7 @@ model_request_emit_signal (ModelRequest *request,
   GDBusConnection *connection;
   const char *interface_name;
 
-  if (!model_request_is_exported (request))
+  if (request->closed_seen || !model_request_is_exported (request))
     return;
 
   connection = g_dbus_interface_skeleton_get_connection (request->portal);
@@ -882,92 +915,19 @@ model_request_emit_signal (ModelRequest *request,
                                  NULL);
 }
 
-static void
-forward_model_loading (GObject      *impl,
-                       const char   *request_handle,
-                       const char   *session_handle,
-                       const char   *message,
-                       ModelRequest *request)
+gboolean
+model_request_flush (ModelRequest *request, GError **error)
 {
-  if (!model_request_matches (request, request_handle, session_handle))
-    return;
-
-  model_request_emit_signal (request,
-                             "ModelLoading",
-                             g_variant_new ("(oos)",
-                                            request_handle,
-                                            session_handle,
-                                            message));
-}
-
-void
-model_request_connect_loading (ModelRequest *request)
-{
-  model_request_connect_signal (request,
-                                "model-loading",
-                                G_CALLBACK (forward_model_loading));
-}
-
-void
-model_request_mark_terminal (ModelRequest *request)
-{
-  request->stream_terminal_seen = TRUE;
-  if (request->expect_results && request->results == NULL)
-    return;
-  if (request->terminal_seen)
-    return;
-
-  request->terminal_seen = TRUE;
-  dex_promise_resolve_boolean (request->terminal, TRUE);
-}
-
-void
-model_request_expect_results (ModelRequest *request)
-{
-  request->expect_results = TRUE;
-}
-
-void
-model_request_set_results (ModelRequest *request,
-                           const char   *request_handle,
-                           const char   *session_handle,
-                           GVariant     *results)
-{
-  if (request->closed_seen || request->results != NULL ||
-      !model_request_is_exported (request) ||
-      xdp_session_dex_is_closed (request->session) ||
-      !g_str_equal (model_request_get_handle (request), request_handle) ||
-      !g_str_equal (request->session_handle, session_handle))
-    return;
-
-  request->results = g_variant_ref (results);
-  model_request_mark_terminal (request);
-}
-
-void
-model_request_take_sealed_fd (ModelRequest *request,
-                              XdpSealedFd  *sealed_fd,
-                              GUnixFDList  *sealed_fd_list)
-{
-  g_return_if_fail (request->resources == NULL);
-
-  request->resources = model_request_resources_new ();
-  request->resources->sealed_fds =
-    g_ptr_array_new_with_free_func (g_object_unref);
-  g_ptr_array_add (request->resources->sealed_fds, sealed_fd);
-  request->resources->sealed_fd_list = sealed_fd_list;
-}
-
-void
-model_request_take_sealed_fds (ModelRequest *request,
-                               GPtrArray    *sealed_fds,
-                               GUnixFDList  *sealed_fd_list)
-{
-  g_return_if_fail (request->resources == NULL);
-
-  request->resources = model_request_resources_new ();
-  request->resources->sealed_fds = sealed_fds;
-  request->resources->sealed_fd_list = sealed_fd_list;
+  static const DexAsyncPairInfo flush =
+    DEX_ASYNC_PAIR_INFO_BOOLEAN (g_dbus_connection_flush, g_dbus_connection_flush_finish);
+  GDBusConnection *connection = g_dbus_interface_skeleton_get_connection (request->portal);
+  if (!connection || request->closed_seen)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Request closed");
+      return FALSE;
+    }
+  return dex_await (dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
+                                      dex_async_pair_new (connection, &flush), NULL), error);
 }
 
 static gboolean
@@ -982,14 +942,8 @@ error_is_cancelled (GError *error)
     return TRUE;
 
   remote_error = g_dbus_error_get_remote_error (error);
-  return g_strcmp0 (remote_error, "org.freedesktop.portal.Error.Cancelled") == 0;
-}
-
-static DexFuture *
-model_request_call_completed (DexFuture *future G_GNUC_UNUSED,
-                              gpointer   user_data G_GNUC_UNUSED)
-{
-  return dex_future_new_true ();
+  return g_strcmp0 (remote_error, "org.freedesktop.portal.Error.Cancelled") == 0 ||
+         g_strcmp0 (remote_error, "aileron.Inference.RequestCancelled") == 0;
 }
 
 void
@@ -998,7 +952,7 @@ model_request_emit_error (ModelRequest *request,
 {
   g_auto(GVariantBuilder) results =
     G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
-  g_autoptr(GError) public_error = g_error_copy (error);
+  g_autoptr(GError) public_error = public_model_error (error);
   g_autofree char *remote_error = NULL;
   XdgDesktopPortalResponseEnum response;
 
@@ -1008,11 +962,9 @@ model_request_emit_error (ModelRequest *request,
   response = error_is_cancelled (error)
                ? XDG_DESKTOP_PORTAL_RESPONSE_CANCELLED
                : XDG_DESKTOP_PORTAL_RESPONSE_OTHER;
-  if (g_dbus_error_is_remote_error (error))
-    {
-      remote_error = g_dbus_error_get_remote_error (error);
-      g_dbus_error_strip_remote_error (public_error);
-    }
+  remote_error = g_dbus_error_get_remote_error (public_error);
+  if (remote_error)
+    g_dbus_error_strip_remote_error (public_error);
 
   g_variant_builder_add (&results,
                          "{sv}",
@@ -1024,9 +976,7 @@ model_request_emit_error (ModelRequest *request,
                            "error_name",
                            g_variant_new_string (remote_error));
 
-  xdp_request_dex_emit_response (request->request,
-                                 response,
-                                  g_variant_builder_end (&results));
+  xdp_request_dex_emit_response (request->request, response, g_variant_builder_end (&results));
 }
 
 static gboolean
@@ -1043,77 +993,6 @@ model_request_cancel_if_session_closed (ModelRequest *request)
                                "Session closed");
   model_request_emit_error (request, error);
   return TRUE;
-}
-
-gboolean
-model_request_await_call (ModelRequest *request,
-                          DexFuture    *call_future)
-{
-  g_autoptr(GError) error = NULL;
-  DexFuture *future;
-
-  if (request->resources != NULL)
-    dex_future_disown (
-      dex_future_finally (dex_ref (call_future),
-                          model_request_call_completed,
-                          model_request_resources_ref (request->resources),
-                          (GDestroyNotify) model_request_resources_unref));
-
-  future = dex_future_first (call_future,
-                             dex_ref (DEX_FUTURE (request->closed)),
-                             NULL);
-  if (!dex_await (future, &error))
-    {
-      if (!request->closed_seen &&
-          xdp_context_is_cancelled (request->context))
-        xdp_request_dex_close (request->request);
-      else
-        model_request_emit_error (request, error);
-      return FALSE;
-    }
-
-  if (request->request_closed_seen || !model_request_is_exported (request))
-    return FALSE;
-
-  return !model_request_cancel_if_session_closed (request);
-}
-
-void
-model_request_finish (ModelRequest *request,
-                      DexFuture    *call_future,
-                      gboolean      wait_for_terminal)
-{
-  g_autoptr(GError) error = NULL;
-  DexFuture *future;
-
-  if (!model_request_await_call (request, call_future))
-    return;
-
-  if (wait_for_terminal && !request->terminal_seen)
-    {
-      future = dex_future_first (dex_ref (DEX_FUTURE (request->terminal)),
-                                 dex_ref (DEX_FUTURE (request->closed)),
-                                 NULL);
-      if (!dex_await (future, &error))
-        {
-          if (!request->closed_seen &&
-              xdp_context_is_cancelled (request->context))
-            xdp_request_dex_close (request->request);
-          else
-            model_request_emit_error (request, error);
-          return;
-        }
-    }
-
-  if (request->request_closed_seen || !model_request_is_exported (request))
-    return;
-
-  if (model_request_cancel_if_session_closed (request))
-    return;
-
-  xdp_request_dex_emit_response (request->request,
-                                 XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS,
-                                 request->results);
 }
 
 gboolean
@@ -1138,4 +1017,308 @@ model_request_emit_session_response (ModelRequest  *request,
                                  XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS,
                                  g_variant_builder_end (&results));
   return TRUE;
+}
+
+/* Use an explicit choice: dismissing a dialog must not record a denial. */
+static gboolean
+prompt_permission (ModelRequest *request, const char *parent, const char *use_case,
+                   gboolean *allowed, GError **error)
+{
+  const char *app = xdp_app_info_get_id (request->app_info);
+  g_autofree char *text = g_strdup_printf (_("Allow %s to use %s with a local model?"), app, use_case);
+  const char *xid = g_str_has_prefix (parent, "x11:") ? parent + 4 : NULL;
+  g_autofree char *attach = xid ? g_strdup_printf ("--attach=%s", xid) : NULL;
+  const char *title = _("Aileron Permission Request");
+  const char *zenity[] = {"zenity", "--list", "--title", title, "--no-markup", "--text", text,
+                          "--column=ID", "--column", _("Permission"), "--hide-column=1", "--print-column=1",
+                          "Allow", _("Allow"), "Deny", _("Deny"), attach, NULL};
+  const char *kdialog[] = {"kdialog", "--title", title, "--menu", text,
+                           "Allow", _("Allow"), "Deny", _("Deny"), xid ? "--attach" : NULL, xid, NULL};
+  const char *desktop = g_getenv ("XDG_CURRENT_DESKTOP");
+  g_auto(GStrv) desktops = g_strsplit (desktop ? desktop : "", G_SEARCHPATH_SEPARATOR_S, -1);
+  gboolean kde = g_strv_contains ((const char *const *) desktops, "KDE");
+  g_autoptr(GSubprocess) dialog = g_subprocess_newv (kde ? kdialog : zenity, G_SUBPROCESS_FLAGS_STDOUT_PIPE, NULL);
+  if (!dialog)
+    dialog = g_subprocess_newv (kde ? zenity : kdialog, G_SUBPROCESS_FLAGS_STDOUT_PIPE, error);
+  if (!dialog)
+    return FALSE;
+  if (!dex_await (dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
+                                    dex_subprocess_wait (dialog), NULL), error))
+    {
+      g_subprocess_force_exit (dialog);
+      return FALSE;
+    }
+  g_autofree char *choice = NULL;
+  if (g_subprocess_get_successful (dialog) &&
+      g_subprocess_communicate_utf8 (dialog, NULL, NULL, &choice, NULL, error))
+    {
+      g_strchomp (choice);
+      if (g_str_equal (choice, "Allow") || g_str_equal (choice, "Deny"))
+        {
+          *allowed = g_str_equal (choice, "Allow");
+          return TRUE;
+        }
+    }
+  if (!*error)
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Permission dialog closed");
+  return FALSE;
+}
+
+/* The private session ID is needed to retire a session created after the
+ * caller disconnects. Bound the read separately from permission dialog time. */
+static JsonObject *
+create_daemon_session (ModelRequest *request, JsonObject *args, GError **error)
+{
+  static DexLimiter *creating;
+  g_autoptr(DexFuture) deadline = dex_timeout_new_seconds (30);
+  if (!creating)
+    creating = dex_limiter_new (8);
+  if (!dex_await (dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
+                                    dex_ref (deadline), dex_limiter_acquire (creating), NULL), error))
+    return NULL;
+  JsonObject *reply = model_varlink_unary ("aileron.Inference.CreateSession", args, deadline, error);
+  dex_limiter_release (creating);
+  return reply;
+}
+
+static gboolean
+authorize_session (ModelRequest *request, const char *parent, const char *use_case, GError **error)
+{
+  static DexLimiter *dialogs;
+  gboolean allowed = FALSE;
+  DexFuture *closed = DEX_FUTURE (request->closed);
+
+  if (!dialogs)
+    dialogs = dex_limiter_new (4);
+  if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (dialogs), NULL), error))
+    return FALSE;
+  gboolean decided = prompt_permission (request, parent, use_case, &allowed, error);
+  if (!decided || request->closed_seen)
+    {
+      dex_limiter_release (dialogs);
+      return FALSE;
+    }
+
+  g_autoptr(JsonObject) permission = json_object_new ();
+  json_object_set_string_member (permission, "app_id", xdp_app_info_get_id (request->app_info));
+  json_object_set_string_member (permission, "use_case", use_case);
+  json_object_set_boolean_member (permission, "allowed", allowed);
+  g_autoptr(DexFuture) deadline = dex_future_first (dex_ref (closed), dex_timeout_new_seconds (30), NULL);
+  g_autoptr(JsonObject) saved = model_varlink_unary ("aileron.Permissions.SetAppPermission",
+                                                     permission, deadline, error);
+  dex_limiter_release (dialogs);
+  if (!saved || request->closed_seen)
+    return FALSE;
+  if (!allowed)
+    g_dbus_error_set_dbus_error (error, "aileron.Inference.PermissionDenied",
+                                 "aileron.Inference.PermissionDenied", NULL);
+  return allowed;
+}
+
+gboolean
+model_session_open (ModelSession *session, ModelRequest *request,
+                    const char *parent_window, const char *instructions)
+{
+  g_autoptr(JsonObject) args = json_object_new ();
+  g_autoptr(JsonObject) reply = NULL;
+  g_autoptr(GError) error = NULL;
+  const char *app = xdp_app_info_get_id (request->app_info);
+  json_object_set_string_member (args, "app_id", app);
+  json_object_set_string_member (args, "use_case", session->use_case);
+  json_object_set_string_member (args, "instructions", instructions);
+  reply = create_daemon_session (request, args, &error);
+  if (!reply && !request->closed_seen)
+    {
+      g_autofree char *name = g_dbus_error_get_remote_error (error);
+      if (g_strcmp0 (name, "aileron.Inference.PermissionPromptRequired") == 0)
+        {
+          g_clear_error (&error);
+          if (authorize_session (request, parent_window, session->use_case, &error))
+            reply = create_daemon_session (request, args, &error);
+        }
+    }
+  if (reply)
+    {
+      session->daemon_id = g_strdup (json_object_get_string_member_with_default (reply, "session_id", NULL));
+      JsonNode *scoped = json_object_get_member (reply, "request_scoped_cancellation");
+      if (!session->daemon_id)
+        g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Missing daemon session ID");
+      else if (!scoped || json_node_get_value_type (scoped) != G_TYPE_BOOLEAN || !json_node_get_boolean (scoped))
+        {
+          end_session (session);
+          g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                               "The model daemon does not support request-scoped cancellation");
+        }
+    }
+  if (request->closed_seen)
+    {
+      end_session (session);
+      model_request_cancel_if_session_closed (request);
+      return FALSE;
+    }
+  if (error)
+    {
+      g_autofree char *name = g_dbus_error_get_remote_error (error);
+      if (g_strcmp0 (name, "aileron.Inference.PermissionDenied") == 0)
+        {
+          g_autofree char *message = g_strdup_printf ("%s: permission denied for %s / %s",
+                                                       name, app, session->use_case);
+          g_clear_error (&error);
+          error = g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.AccessDenied", message);
+        }
+      model_request_emit_error (request, error);
+    }
+  return error == NULL;
+}
+
+static char *
+media_path (int fd)
+{
+  return g_strdup_printf ("/proc/%u/fd/%d", getpid (), fd);
+}
+
+void
+model_request_set_media_path (ModelRequest *request, JsonObject *args, const char *name, XdpSealedFd *fd)
+{
+  g_autofree char *path = media_path (xdp_sealed_fd_get_fd (fd));
+  request->has_media = TRUE;
+  json_object_set_string_member (args, name, path);
+}
+
+void
+model_request_set_media_paths (ModelRequest *request, JsonObject *args, GPtrArray *fds)
+{
+  JsonArray *paths = json_array_new ();
+  for (size_t i = 0; i < fds->len; i++)
+    {
+      g_autofree char *path = media_path (xdp_sealed_fd_get_fd (g_ptr_array_index (fds, i)));
+      json_array_add_string_element (paths, path);
+    }
+  request->has_media |= fds->len > 0;
+  json_object_set_array_member (args, "media_paths", paths);
+}
+
+void
+model_request_run (ModelRequest *request, ModelSession *session, const char *method, JsonObject *args)
+{
+  static DexLimiter *background;
+  static unsigned active_prewarm, media_calls;
+  DexLimiter *workers = data_workers ();
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GVariant) results = NULL;
+  gboolean synth = g_str_equal (method, "StreamSynthesize");
+  gboolean measuring = g_str_equal (method, "MeasureRequest");
+  gboolean prewarming = g_str_equal (method, "Prewarm");
+  gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE, media_claimed = FALSE;
+  DexFuture *closed = DEX_FUTURE (request->closed);
+  JsonNode *options = json_object_get_member (args, "options");
+
+  /* Cancelled media calls release their inference slots immediately, but
+   * keep their published descriptors until the peer replies or disconnects.
+   * Bound those socket/descriptor lifetimes independently of inference. */
+  if (request->has_media)
+    {
+      if (media_calls >= 16)
+        {
+          g_dbus_error_set_dbus_error (&error, "aileron.Inference.ModelUnavailable",
+                                       "Too many outstanding media requests", NULL);
+          goto out;
+        }
+      media_calls++;
+      media_claimed = TRUE;
+    }
+  if (synth)
+    {
+      if (session->synthesizing)
+        {
+          g_dbus_error_set_dbus_error (&error, "org.freedesktop.DBus.Error.Failed",
+                                       "aileron.Inference.InvalidInput: synthesis already in progress", NULL);
+          goto out;
+        }
+      session->synthesizing = synthesis_claimed = TRUE;
+    }
+  if (prewarming)
+    {
+      if (active_prewarm >= 4)
+        {
+          g_dbus_error_set_dbus_error (&error, "org.freedesktop.DBus.Error.Failed",
+                                       "aileron.Inference.ModelUnavailable: too many concurrent Prewarm operations", NULL);
+          goto out;
+        }
+      active_prewarm++;
+      prewarm_claimed = TRUE;
+    }
+  /* Dispatch numbered requests in session order before taking a global worker. */
+  if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (session->inference_slot), NULL), &error))
+    goto out;
+  request->session_slot = session->inference_slot;
+  if (options && g_str_equal (json_object_get_string_member_with_default (
+             json_node_get_object (options), "execution_mode", ""), "background"))
+    {
+      if (!background)
+        background = dex_limiter_new (8);
+      if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (background), NULL), &error))
+        goto out;
+      request->background_slot = background;
+    }
+  if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (workers), NULL), &error))
+    goto out;
+  request->worker_slot = workers;
+  if (session->ending)
+    {
+      g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Session is closing");
+      goto out;
+    }
+  if (session->retry_cancel)
+    {
+      g_clear_pointer (&session->cancelling, dex_unref);
+      session->cancelling = cancel_daemon_request (session);
+      session->retry_cancel = FALSE;
+    }
+  if (session->cancelling && !dex_await (dex_future_first (
+        dex_ref (closed), dex_ref (session->cancelling), NULL), &error))
+    {
+      if (!request->closed_seen)
+        session->retry_cancel = TRUE;
+      goto out;
+    }
+  if (request->closed_seen)
+    goto out;
+  json_object_set_string_member (args, "session_id", session->daemon_id);
+  gboolean streaming = g_str_has_prefix (method, "Stream");
+  if (!prewarming && !measuring)
+    {
+      if (session->last_request_number == G_MAXINT64)
+        {
+          g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED, "Session request numbers exhausted");
+          goto out;
+        }
+      json_object_set_int_member (args, "request_number", ++session->last_request_number);
+    }
+  /* MeasureRequest is unnumbered. Drain its reply with the session slot held
+   * so a session-wide cancellation cannot affect a subsequent request. */
+  request->awaiting_unary_reply = prewarming || measuring;
+  if (!prewarming)
+    request->active_session = session;
+  model_request_emit_signal (request, "ModelLoading",
+    g_variant_new ("(oos)", model_request_get_handle (request), request->session_handle, "preparing model"));
+  model_stream_call (request, method, args, streaming, request->has_media || request->awaiting_unary_reply,
+                     closed, &results, &error);
+  request->awaiting_unary_reply = FALSE;
+  request->active_session = NULL;
+
+out:
+  release_worker_slots (request);
+  if (media_claimed)
+    media_calls--;
+  if (prewarm_claimed)
+    active_prewarm--;
+  if (synthesis_claimed)
+    session->synthesizing = FALSE;
+  if (request->request_closed_seen || model_request_cancel_if_session_closed (request))
+    return;
+  if (error)
+    model_request_emit_error (request, error);
+  else
+    xdp_request_dex_emit_response (request->request, XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS, results);
 }
