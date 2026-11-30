@@ -1155,9 +1155,15 @@ authorize_session (ModelRequest *request, const char *parent, const char *use_ca
   if (!pending)
     pending = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, dex_unref);
   key = g_strdup_printf ("%s/%s", xdp_app_info_get_id (request->app_info), capability);
-  existing = g_hash_table_lookup (pending, key);
-  if (existing)
-    return dex_await (dex_future_first (dex_ref (closed), dex_ref (DEX_FUTURE (existing)), NULL), error);
+  while ((existing = g_hash_table_lookup (pending, key)) != NULL)
+    {
+      gboolean decided_by_owner;
+      decided_by_owner = dex_await_boolean (dex_future_first (dex_ref (closed),
+                                                              dex_ref (DEX_FUTURE (existing)), NULL), error);
+      if (decided_by_owner || *error)
+        return decided_by_owner;
+      /* The owner's request was closed. A live waiter can now show the dialog. */
+    }
   if (!dialogs)
     dialogs = dex_limiter_new (4);
   finished = dex_promise_new ();
@@ -1197,7 +1203,9 @@ release:
   dex_limiter_release (dialogs);
 done:
   g_hash_table_remove (pending, key);
-  if (*error)
+  if (request->closed_seen)
+    dex_promise_resolve_boolean (finished, FALSE);
+  else if (*error)
     dex_promise_reject (finished, g_error_copy (*error));
   else if (!allowed)
     dex_promise_reject (finished, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Permission request closed"));
@@ -1359,7 +1367,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       gboolean enabled;
       if (!xdp_context_is_experimental_portal_enabled (request->context, "Vision1"))
         {
-          g_set_error_literal (&error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED, "Vision1 is disabled");
+          g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_NOT_ALLOWED,
+                               "Vision1 is disabled");
           goto out;
         }
       if (!xdp_entitlements_check (xdp_app_info_get_entitlements (request->app_info),

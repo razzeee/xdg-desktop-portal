@@ -850,10 +850,35 @@ class TestModelPortals:
         assert result.results["error_name"] == ACCESS_DENIED
         assert not daemon.media
         assert not daemon.calls["StreamResponse"]
+        for use_case in ("vision.describe", "vision.ocr"):
+            result = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, VISION)).call(
+                "CreateSession", parent_window="", use_case=use_case, instructions="", options={}
+            )
+            assert result.results["error_name"] == ACCESS_DENIED
         assert [(p["capability"], p["allowed"]) for p in daemon.calls["SetAppPermission"]] == [
             ("language.generate", True),
             ("vision.image_to_text", False),
         ]
+
+    def test_closed_prompt_owner_leaves_waiter_usable(
+        self, daemon, portals, dbus_con, xdp_bin_path, tmp_path
+    ):
+        daemon.prompt = True
+        marker = tmp_path / "prompt-open"
+        dialog = xdp_bin_path / "zenity"
+        dialog.write_text(
+            f'#!/bin/sh\nif mkdir "{marker}"; then exec sleep 30; fi\necho Allow\n'
+        )
+        dialog.chmod(0o755)
+        interface = xdp.get_portal_iface(dbus_con, LANGUAGE)
+        owner = xdp.Request(dbus_con, interface)
+        interface.CreateSession("", "language.summarize", "", {"handle_token": owner.handle_token})
+        xdp.wait_for(marker.exists)
+        with _close_when(owner, lambda: len(daemon.calls["CreateSession"]) == 2):
+            _, waiter, _, _ = _create_session(dbus_con, LANGUAGE, "language.translate")
+        assert len(daemon.calls["SetAppPermission"]) == 1
+        assert daemon.calls["SetAppPermission"][0]["allowed"]
+        _close_session(waiter)
 
     def test_language_measurement_and_schema_options(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(

@@ -209,7 +209,11 @@ class Handler(socketserver.BaseRequestHandler):
         decision = True
         if server.prompt and method in ("CreateSession", "EnableImageInput"):
             if method == "CreateSession":
-                app_id, capability = params["app_id"], "language.generate"
+                app_id, capability = params["app_id"], params["use_case"]
+                if capability.startswith("language.") and capability != "language.embed":
+                    capability = "language.generate"
+                elif capability in ("vision.describe", "vision.ocr"):
+                    capability = "vision.image_to_text"
             else:
                 app_id, capability = server.session_apps[params["session_id"]], "vision.image_to_text"
             decision = server.permissions.get((app_id, capability))
