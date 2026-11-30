@@ -23,6 +23,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
         self.prompt = False
         self.session_lock = threading.Lock()
         self.session_count = 0
+        self.voices = None
 
     def replies(self, method, params):
         if method == "GetUseCaseAvailability":
@@ -41,6 +42,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                 "session_id": "private-id" if index == 1 else f"private-{index}",
                 "profile_id": "profile",
                 "request_scoped_cancellation": True,
+                **({"voices": self.voices} if self.voices is not None else {}),
             }
         elif method == "GetReasoningCapabilities":
             yield {

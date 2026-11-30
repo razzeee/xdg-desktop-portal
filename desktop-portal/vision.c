@@ -175,10 +175,7 @@ handle_vision_create_session (XdpDbusVision1        *object,
                                            invocation,
                                            model_request_get_handle (request));
 
-  if (!model_session_open (session, request, arg_parent_window, arg_instructions))
-    return G_DBUS_METHOD_INVOCATION_HANDLED;
-
-  if (model_request_emit_session_response (request, dex_session))
+  if (model_session_open (session, request, arg_parent_window, arg_instructions))
     xdp_session_dex_store_take_session (vision->sessions,
                                         g_steal_pointer (&session));
 

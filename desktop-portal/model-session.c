@@ -995,9 +995,10 @@ model_request_cancel_if_session_closed (ModelRequest *request)
   return TRUE;
 }
 
-gboolean
-model_request_emit_session_response (ModelRequest  *request,
-                                     XdpSessionDex *session)
+static gboolean
+model_request_emit_session_response (ModelRequest *request,
+                                     ModelSession *session,
+                                     JsonObject   *reply)
 {
   g_auto(GVariantBuilder) results =
     G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
@@ -1012,7 +1013,29 @@ model_request_emit_session_response (ModelRequest  *request,
                          "{sv}",
                          "session_handle",
                          g_variant_new_object_path (
-                           xdp_session_dex_get_object_path (session)));
+                           xdp_session_dex_get_object_path (session->session)));
+  if (g_str_equal (session->use_case, "speech.synthesize"))
+    {
+      JsonNode *node = json_object_get_member (reply, "voices");
+      if (node && JSON_NODE_HOLDS_ARRAY (node))
+        {
+          JsonArray *array = json_node_get_array (node);
+          g_auto(GVariantBuilder) voices = G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE ("a(ss)"));
+
+          for (size_t i = 0; i < json_array_get_length (array); i++)
+            {
+              JsonNode *element = json_array_get_element (array, i);
+              if (!JSON_NODE_HOLDS_OBJECT (element))
+                continue;
+              JsonObject *voice = json_node_get_object (element);
+              const char *id = json_object_get_string_member_with_default (voice, "id", NULL);
+              const char *name = json_object_get_string_member_with_default (voice, "name", NULL);
+              if (id && *id && name && *name)
+                g_variant_builder_add (&voices, "(ss)", id, name);
+            }
+          g_variant_builder_add (&results, "{sv}", "voices", g_variant_builder_end (&voices));
+        }
+    }
   xdp_request_dex_emit_response (request->request,
                                  XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS,
                                  g_variant_builder_end (&results));
@@ -1167,8 +1190,9 @@ model_session_open (ModelSession *session, ModelRequest *request,
           error = g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.AccessDenied", message);
         }
       model_request_emit_error (request, error);
+      return FALSE;
     }
-  return error == NULL;
+  return model_request_emit_session_response (request, session, reply);
 }
 
 static char *

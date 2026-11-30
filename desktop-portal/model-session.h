@@ -105,9 +105,6 @@ GVariant *model_generation_options_from_vardict (GVariant *options,
 void model_request_emit_error (ModelRequest *request,
                                GError       *error);
 
-gboolean model_request_emit_session_response (ModelRequest  *request,
-                                               XdpSessionDex *session);
-
 gboolean model_session_open (ModelSession *session, ModelRequest *request,
                              const char *parent_window, const char *instructions);
 

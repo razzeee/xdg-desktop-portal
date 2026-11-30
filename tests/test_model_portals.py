@@ -1534,9 +1534,16 @@ class TestModelPortals:
         _close_session(session)
 
     def test_spoken_language_stream_synthesize(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
+        daemon.voices = [
+            {"id": "voice-2", "name": "First speaker"},
+            {"id": "voice-1", "name": "Second speaker"},
+        ]
+        interface, session, create, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
+        voices = create.response.results["voices"]
+        assert voices.signature == "(ss)"
+        assert voices == [("voice-2", "First speaker"), ("voice-1", "Second speaker")]
 
         with _record_signals(
             dbus_con, SPOKEN_LANGUAGE, ("ModelLoading", "AudioReceived")
@@ -1547,7 +1554,7 @@ class TestModelPortals:
                 session_handle=session.handle,
                 text="Hello.",
                 options={
-                    "voice_id": dbus.String("voice-1", variant_level=1),
+                    "voice_id": dbus.String(voices[1][0], variant_level=1),
                     "language_hint": dbus.String("en", variant_level=1),
                     "execution_mode": dbus.String("background", variant_level=1),
                 },
@@ -1573,6 +1580,22 @@ class TestModelPortals:
             (b"\x03\x00\x04\x00", 24000, 1, "s16le", False),
             (b"", 24000, 1, "s16le", True),
         ]
+        _close_session(session)
+
+    @pytest.mark.parametrize(
+        "use_case, advertised, expected",
+        [
+            ("speech.transcribe", [{"id": "private", "name": "Private"}], None),
+            ("speech.synthesize", None, None),
+            ("speech.synthesize", [], []),
+        ],
+    )
+    def test_optional_synthesis_voices(
+        self, daemon, portals, dbus_con, use_case, advertised, expected
+    ):
+        daemon.voices = advertised
+        _, session, create, _ = _create_session(dbus_con, SPOKEN_LANGUAGE, use_case)
+        assert create.response.results.get("voices") == expected
         _close_session(session)
 
     @pytest.mark.parametrize(
