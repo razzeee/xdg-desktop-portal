@@ -339,22 +339,35 @@ class TestModelPortals:
 
     @pytest.mark.parametrize(
         "xdp_app_info",
-        [xdp.AppInfoFlatpak(entitlements_version=1, entitlements=[f"org.freedesktop.portal.{LANGUAGE}"])],
+        [
+            xdp.AppInfoFlatpak(
+                entitlements_version=1,
+                entitlements=[f"org.freedesktop.portal.{LANGUAGE}"],
+            )
+        ],
         indirect=True,
     )
-    def test_language_image_measurement_requires_vision_entitlement(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+    def test_language_image_measurement_requires_vision_entitlement(
+        self, daemon, portals, dbus_con
+    ):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
         fd = _new_memfd("not-authorized", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
-                "MeasureRequest", session_handle=session.handle,
+                "MeasureRequest",
+                session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
-                guided=False, fields=dbus.Array([], signature="(sssb)"),
-                tools=dbus.Array([], signature="(sss)"), options={},
+                guided=False,
+                fields=dbus.Array([], signature="(sssb)"),
+                tools=dbus.Array([], signature="(sss)"),
+                options={},
             )
         finally:
             os.close(fd)
+        assert result is not None
         assert result.response == 2
         assert result.results["error_name"] == "org.freedesktop.portal.Error.NotAllowed"
         assert not daemon.calls["EnableImageInput"]
@@ -846,7 +859,9 @@ class TestModelPortals:
         dialog = xdp_bin_path / "zenity"
         dialog.write_text("#!/bin/sh\necho Allow\n")
         dialog.chmod(0o755)
-        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.summarize")
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.summarize"
+        )
         dialog.write_text("#!/bin/sh\necho Deny\n")
         fd = _new_memfd("image", b"image")
         try:
@@ -859,15 +874,23 @@ class TestModelPortals:
             )
         finally:
             os.close(fd)
+        assert result is not None
         assert result.results["error_name"] == ACCESS_DENIED
         assert not daemon.media
         assert not daemon.calls["StreamResponse"]
         for use_case in ("vision.describe", "vision.ocr"):
             result = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, VISION)).call(
-                "CreateSession", parent_window="", use_case=use_case, instructions="", options={}
+                "CreateSession",
+                parent_window="",
+                use_case=use_case,
+                instructions="",
+                options={},
             )
+            assert result is not None
             assert result.results["error_name"] == ACCESS_DENIED
-        assert [(p["capability"], p["allowed"]) for p in daemon.calls["SetAppPermission"]] == [
+        assert [
+            (p["capability"], p["allowed"]) for p in daemon.calls["SetAppPermission"]
+        ] == [
             ("language.generate", True),
             ("vision.image_to_text", False),
         ]
@@ -884,7 +907,9 @@ class TestModelPortals:
         dialog.chmod(0o755)
         interface = xdp.get_portal_iface(dbus_con, LANGUAGE)
         owner = xdp.Request(dbus_con, interface)
-        interface.CreateSession("", "language.summarize", "", {"handle_token": owner.handle_token})
+        interface.CreateSession(
+            "", "language.summarize", "", {"handle_token": owner.handle_token}
+        )
         xdp.wait_for(lambda: marker.exists() or owner.response is not None)
         assert marker.exists()
         with _close_when(owner, lambda: len(daemon.calls["CreateSession"]) == 2):
@@ -909,7 +934,8 @@ class TestModelPortals:
             dbus_con, LANGUAGE, ("TokenReceived", "GuidedSnapshotReceived")
         ) as signals:
             response = _call_as_session_owner(
-                LANGUAGE, xdp.Request(dbus_con, interface),
+                LANGUAGE,
+                xdp.Request(dbus_con, interface),
                 "MeasureRequest",
                 session_handle=session.handle,
                 input_json="Classify this message",
@@ -1389,7 +1415,8 @@ class TestModelPortals:
                 try:
                     request = xdp.Request(dbus_con, interface)
                     response = _call_as_session_owner(
-                        LANGUAGE, request,
+                        LANGUAGE,
+                        request,
                         "StreamResponse",
                         session_handle=session.handle,
                         input_json=input_json,
@@ -1561,7 +1588,8 @@ class TestModelPortals:
         ) as signals:
             request = xdp.Request(dbus_con, interface)
             response = _call_as_session_owner(
-                LANGUAGE, request,
+                LANGUAGE,
+                request,
                 "StreamEmbed",
                 session_handle=session.handle,
                 text="Embed this",
@@ -1601,7 +1629,8 @@ class TestModelPortals:
             try:
                 request = xdp.Request(dbus_con, interface)
                 response = _call_as_session_owner(
-                    SPOKEN_LANGUAGE, request,
+                    SPOKEN_LANGUAGE,
+                    request,
                     "StreamTranscribe",
                     session_handle=session.handle,
                     audio_fd=dbus.types.UnixFd(fd),
@@ -1637,7 +1666,8 @@ class TestModelPortals:
         ) as signals:
             request = xdp.Request(dbus_con, interface)
             response = _call_as_session_owner(
-                SPOKEN_LANGUAGE, request,
+                SPOKEN_LANGUAGE,
+                request,
                 "StreamSynthesize",
                 session_handle=session.handle,
                 text="Hello.",
@@ -1695,7 +1725,8 @@ class TestModelPortals:
             try:
                 request = xdp.Request(dbus_con, interface)
                 response = _call_as_session_owner(
-                    VISION, request,
+                    VISION,
+                    request,
                     method,
                     session_handle=session.handle,
                     image_fd=dbus.types.UnixFd(fd),

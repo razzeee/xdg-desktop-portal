@@ -206,23 +206,32 @@ class Handler(socketserver.BaseRequestHandler):
                     (media.read(), fcntl.fcntl(media, fcntl.F_GET_SEALS))
                 )
         replies: list[dict[str, object]]
-        decision = True
+        decision: bool | None = True
         if server.prompt and method in ("CreateSession", "EnableImageInput"):
             if method == "CreateSession":
                 app_id, capability = params["app_id"], params["use_case"]
-                if capability.startswith("language.") and capability != "language.embed":
+                if (
+                    capability.startswith("language.")
+                    and capability != "language.embed"
+                ):
                     capability = "language.generate"
                 elif capability in ("vision.describe", "vision.ocr"):
                     capability = "vision.image_to_text"
             else:
-                app_id, capability = server.session_apps[params["session_id"]], "vision.image_to_text"
+                app_id, capability = (
+                    server.session_apps[params["session_id"]],
+                    "vision.image_to_text",
+                )
             decision = server.permissions.get((app_id, capability))
         if method == "SetAppPermission":
-            server.permissions[(params["app_id"], params["capability"])] = params["allowed"]
+            server.permissions[(params["app_id"], params["capability"])] = params[
+                "allowed"
+            ]
         if decision is not True:
             replies = [
                 {
-                    "error": "aileron.Inference.PermissionPromptRequired" if decision is None
+                    "error": "aileron.Inference.PermissionPromptRequired"
+                    if decision is None
                     else "aileron.Inference.PermissionDenied",
                     "parameters": {"app_id": app_id, "capability": capability},
                 }
