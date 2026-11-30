@@ -1879,7 +1879,7 @@ class TestModelPortals:
         assert response is not None
         assert response.response == 2
         assert response.results["error_name"] == ACCESS_DENIED
-        assert "PermissionDenied" in response.results["error"]
+        assert response.results["error"] == "Model permission denied"
         assert not daemon.calls["EndSession"]
 
     def test_cancel_during_session_creation(self, daemon, portals, dbus_con):
