@@ -995,6 +995,39 @@ model_request_cancel_if_session_closed (ModelRequest *request)
   return TRUE;
 }
 
+static void
+add_synthesis_voices (GVariantBuilder *results,
+                      JsonObject      *reply)
+{
+  JsonNode *node;
+  g_auto(GVariantBuilder) voices = G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE ("a(ss)"));
+  JsonArray *array;
+
+  node = json_object_get_member (reply, "voices");
+  if (node == NULL || !JSON_NODE_HOLDS_ARRAY (node))
+    return;
+
+  array = json_node_get_array (node);
+  for (size_t i = 0; i < json_array_get_length (array); i++)
+    {
+      JsonNode *element;
+      JsonObject *voice;
+      const char *id;
+      const char *name;
+
+      element = json_array_get_element (array, i);
+      if (!JSON_NODE_HOLDS_OBJECT (element))
+        continue;
+
+      voice = json_node_get_object (element);
+      id = json_object_get_string_member_with_default (voice, "id", NULL);
+      name = json_object_get_string_member_with_default (voice, "name", NULL);
+      if (id != NULL && id[0] != '\0' && name != NULL && name[0] != '\0')
+        g_variant_builder_add (&voices, "(ss)", id, name);
+    }
+  g_variant_builder_add (results, "{sv}", "voices", g_variant_builder_end (&voices));
+}
+
 static gboolean
 model_request_emit_session_response (ModelRequest *request,
                                      ModelSession *session,
@@ -1015,27 +1048,7 @@ model_request_emit_session_response (ModelRequest *request,
                          g_variant_new_object_path (
                            xdp_session_dex_get_object_path (session->session)));
   if (g_str_equal (session->use_case, "speech.synthesize"))
-    {
-      JsonNode *node = json_object_get_member (reply, "voices");
-      if (node && JSON_NODE_HOLDS_ARRAY (node))
-        {
-          JsonArray *array = json_node_get_array (node);
-          g_auto(GVariantBuilder) voices = G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE ("a(ss)"));
-
-          for (size_t i = 0; i < json_array_get_length (array); i++)
-            {
-              JsonNode *element = json_array_get_element (array, i);
-              if (!JSON_NODE_HOLDS_OBJECT (element))
-                continue;
-              JsonObject *voice = json_node_get_object (element);
-              const char *id = json_object_get_string_member_with_default (voice, "id", NULL);
-              const char *name = json_object_get_string_member_with_default (voice, "name", NULL);
-              if (id && *id && name && *name)
-                g_variant_builder_add (&voices, "(ss)", id, name);
-            }
-          g_variant_builder_add (&results, "{sv}", "voices", g_variant_builder_end (&voices));
-        }
-    }
+    add_synthesis_voices (&results, reply);
   xdp_request_dex_emit_response (request->request,
                                  XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS,
                                  g_variant_builder_end (&results));

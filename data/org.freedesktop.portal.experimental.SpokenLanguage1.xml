@@ -11,7 +11,7 @@
 
       **Interface**: ``org.freedesktop.portal.experimental.SpokenLanguage1``
 
-      **Version**: Experimental 🧪
+      **Version**: 2 (experimental 🧪)
 
       Supported use-cases are ``speech.transcribe`` for verbatim source-language
       transcription, ``speech.translate`` for speech-to-English translation, and
@@ -83,7 +83,7 @@
         The session @use_case selects whether StreamTranscribe returns a
         verbatim source-language transcript or an English translation. The
         session handle is returned in the Request response under the
-        ``session_handle`` key. For ``speech.synthesize`` the results may also
+        ``session_handle`` key. Since version 2, for ``speech.synthesize`` the results may also
         contain ``voices`` (``a(ss)``): ordered pairs of opaque voice ID and
         display name for the selected profile. Pass an ID to StreamSynthesize
         on this session. The empty ID always selects the default and is not

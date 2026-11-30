@@ -1047,8 +1047,9 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal in (LANGUAGE, SPOKEN_LANGUAGE, VISION):
-            xdp.check_version(dbus_con, portal, 1)
+        xdp.check_version(dbus_con, LANGUAGE, 1)
+        xdp.check_version(dbus_con, SPOKEN_LANGUAGE, 2)
+        xdp.check_version(dbus_con, VISION, 1)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
         xml = portal.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
