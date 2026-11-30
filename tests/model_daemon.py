@@ -23,6 +23,8 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
         self.prompt = False
         self.session_lock = threading.Lock()
         self.session_count = 0
+        self.session_apps = {}
+        self.permissions = {}
 
     def replies(self, method, params):
         if method == "GetUseCaseAvailability":
@@ -37,8 +39,10 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
             with self.session_lock:
                 self.session_count += 1
                 index = self.session_count
+                session_id = "private-id" if index == 1 else f"private-{index}"
+                self.session_apps[session_id] = params["app_id"]
             yield {
-                "session_id": "private-id" if index == 1 else f"private-{index}",
+                "session_id": session_id,
                 "profile_id": "profile",
                 "request_scoped_cancellation": True,
             }
@@ -154,6 +158,9 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     "maximum": 2.0,
                 }
             }
+        elif method == "GetAppPermission":
+            decision = self.permissions.get((params["app_id"], params["capability"]))
+            yield {} if decision is None else {"allowed": decision}
         elif method in (
             "EndSession",
             "CancelActiveRequest",
@@ -181,7 +188,7 @@ class Handler(socketserver.BaseRequestHandler):
         interface, method = call["method"].rsplit(".", 1)
         assert interface == (
             "aileron.Permissions"
-            if method == "SetAppPermission"
+            if method in ("SetAppPermission", "GetAppPermission")
             else "aileron.Inference"
         )
         assert bool(call.get("more")) == method.startswith("Stream")
@@ -199,19 +206,21 @@ class Handler(socketserver.BaseRequestHandler):
                     (media.read(), fcntl.fcntl(media, fcntl.F_GET_SEALS))
                 )
         replies: list[dict[str, object]]
-        if (
-            server.prompt
-            and method in ("CreateSession", "EnableImageInput")
-            and not server.calls["SetAppPermission"]
-        ):
+        decision = True
+        if server.prompt and method in ("CreateSession", "EnableImageInput"):
+            if method == "CreateSession":
+                app_id, capability = params["app_id"], "language.generate"
+            else:
+                app_id, capability = server.session_apps[params["session_id"]], "vision.image_to_text"
+            decision = server.permissions.get((app_id, capability))
+        if method == "SetAppPermission":
+            server.permissions[(params["app_id"], params["capability"])] = params["allowed"]
+        if decision is not True:
             replies = [
                 {
-                    "error": "aileron.Inference.PermissionPromptRequired",
-                    "parameters": {
-                        "capability": "language.generate"
-                        if method == "CreateSession"
-                        else "vision.image_to_text"
-                    },
+                    "error": "aileron.Inference.PermissionPromptRequired" if decision is None
+                    else "aileron.Inference.PermissionDenied",
+                    "parameters": {"app_id": app_id, "capability": capability},
                 }
             ]
         elif server.failure:

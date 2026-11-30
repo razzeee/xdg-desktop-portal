@@ -326,6 +326,29 @@ class TestModelPortals:
         assert available
         assert daemon.calls["GetUseCaseAvailability"]
 
+    @pytest.mark.parametrize(
+        "xdp_app_info",
+        [xdp.AppInfoFlatpak(entitlements_version=1, entitlements=[f"org.freedesktop.portal.{LANGUAGE}"])],
+        indirect=True,
+    )
+    def test_language_image_measurement_requires_vision_entitlement(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+        fd = _new_memfd("not-authorized", b"image")
+        try:
+            result = xdp.Request(dbus_con, interface).call(
+                "MeasureRequest", session_handle=session.handle,
+                input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
+                media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                guided=False, fields=dbus.Array([], signature="(sssb)"),
+                tools=dbus.Array([], signature="(sss)"), options={},
+            )
+        finally:
+            os.close(fd)
+        assert result.response == 2
+        assert not daemon.calls["EnableImageInput"]
+        assert not daemon.calls["MeasureRequest"]
+        assert not daemon.media
+
     def test_cancel_before_daemon_opens_media(self, daemon, portals, dbus_con):
         speech, session, _, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
@@ -807,11 +830,12 @@ class TestModelPortals:
     def test_language_image_denial_precedes_media_dispatch(
         self, daemon, portals, dbus_con, xdp_bin_path
     ):
-        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.summarize")
         daemon.prompt = True
         dialog = xdp_bin_path / "zenity"
-        dialog.write_text("#!/bin/sh\necho Deny\n")
+        dialog.write_text("#!/bin/sh\necho Allow\n")
         dialog.chmod(0o755)
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.summarize")
+        dialog.write_text("#!/bin/sh\necho Deny\n")
         fd = _new_memfd("image", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
@@ -826,7 +850,10 @@ class TestModelPortals:
         assert result.results["error_name"] == ACCESS_DENIED
         assert not daemon.media
         assert not daemon.calls["StreamResponse"]
-        assert daemon.calls["SetAppPermission"][0]["capability"] == "vision.image_to_text"
+        assert [(p["capability"], p["allowed"]) for p in daemon.calls["SetAppPermission"]] == [
+            ("language.generate", True),
+            ("vision.image_to_text", False),
+        ]
 
     def test_language_measurement_and_schema_options(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
@@ -916,7 +943,7 @@ class TestModelPortals:
                 response = request.call(
                     "MeasureRequest",
                     session_handle=session.handle,
-                    input_json="[]",
+                    input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                     media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
                     guided=False,
                     fields=dbus.Array([], signature="(sssb)"),
@@ -1298,7 +1325,7 @@ class TestModelPortals:
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.translate"
         )
-        input_json = '[{"type":"input_text","text":"Hi"}]'
+        input_json = '[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]'
         media = b"immutable media"
         options = {
             "maximum_response_tokens": dbus.Int64(64, variant_level=1),
