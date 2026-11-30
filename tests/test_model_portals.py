@@ -798,10 +798,35 @@ class TestModelPortals:
             assert response.results["error_name"] == ACCESS_DENIED
         writes = daemon.calls["SetAppPermission"]
         if choice in ("Allow", "Deny"):
+            assert [write["capability"] for write in writes] == ["language.generate"]
             assert [write["allowed"] for write in writes] == [choice == "Allow"]
         else:
             assert not writes
         assert len(daemon.calls["CreateSession"]) == (2 if choice == "Allow" else 1)
+
+    def test_language_image_denial_precedes_media_dispatch(
+        self, daemon, portals, dbus_con, xdp_bin_path
+    ):
+        interface, session, _, _ = _create_session(dbus_con, "Language", "language.summarize")
+        daemon.prompt = True
+        dialog = xdp_bin_path / "zenity"
+        dialog.write_text("#!/bin/sh\necho Deny\n")
+        dialog.chmod(0o755)
+        fd = _new_memfd("image", b"image")
+        try:
+            result = xdp.Request(dbus_con, interface).call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
+                media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={},
+            )
+        finally:
+            os.close(fd)
+        assert result.results["error_name"] == ACCESS_DENIED
+        assert not daemon.media
+        assert not daemon.calls["StreamResponse"]
+        assert daemon.calls["SetAppPermission"][0]["capability"] == "vision.image_to_text"
 
     def test_language_measurement_and_schema_options(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(

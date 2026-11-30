@@ -159,6 +159,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
             "CancelActiveRequest",
             "CancelRequest",
             "Prewarm",
+            "EnableImageInput",
             "SetAppPermission",
         ):
             yield {}
@@ -200,13 +201,17 @@ class Handler(socketserver.BaseRequestHandler):
         replies: list[dict[str, object]]
         if (
             server.prompt
-            and method == "CreateSession"
+            and method in ("CreateSession", "EnableImageInput")
             and not server.calls["SetAppPermission"]
         ):
             replies = [
                 {
                     "error": "aileron.Inference.PermissionPromptRequired",
-                    "parameters": {},
+                    "parameters": {
+                        "capability": "language.generate"
+                        if method == "CreateSession"
+                        else "vision.image_to_text"
+                    },
                 }
             ]
         elif server.failure:
