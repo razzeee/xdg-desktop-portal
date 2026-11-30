@@ -87,7 +87,9 @@
         contain ``voices`` (``a(ss)``): ordered pairs of opaque voice ID and
         display name for the selected profile. Pass an ID to StreamSynthesize
         on this session. The empty ID always selects the default and is not
-        listed. A missing or empty list advertises no named voices.
+        listed. A missing or empty list advertises no named voices. If the
+        profile is reinstalled, open a new session before selecting a named
+        voice again. The default voice remains available on the existing session.
     -->
     <method name="CreateSession">
       <arg type="s" name="parent_window" direction="in"/>
