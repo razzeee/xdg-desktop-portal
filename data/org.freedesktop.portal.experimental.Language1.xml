@@ -241,9 +241,16 @@
         A role-message array contains objects with ``role``
         (``system``, ``user``, ``assistant``, or ``tool``) and a non-empty
         ``content`` array. Content parts support ``input_text``,
-        ``output_text`` and ``input_image``. Image input requires additional
+        ``output_text``, ``input_image`` and (since version 3) ``input_audio``.
+        Audio parts reference mono 16 kHz PCM16 WAV memfds with MIME type
+        ``audio/wav``. Up to eight audio parts and 30 seconds combined are
+        accepted in prompt order, interleaved with text and images. Audio
+        requires additional audio-prompt consent. If the assigned profile
+        cannot process audio, the Request response contains the error_name
+        ``org.freedesktop.portal.Error.UnsupportedInput``.
+        Image input requires additional
         consent to generate text from images, including for guided requests
-        and measurement. Image parts
+        and measurement. Media parts
         reference @media_fds by ``fd_index`` and include ``mime_type``. The
         method returns a Request handle immediately. Output chunks are emitted
         as TokenReceived signals; completion, cancellation, and failures are reported through the
