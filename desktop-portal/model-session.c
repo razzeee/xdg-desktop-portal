@@ -1130,8 +1130,13 @@ create_daemon_session (ModelRequest *request, JsonObject *args, GError **error)
   return reply;
 }
 
+typedef enum {
+  PERMISSION_PROMPT_OWNER_CLOSED,
+  PERMISSION_PROMPT_DECISION_AVAILABLE,
+} PermissionPromptOutcome;
+
 static gboolean
-authorize_session (ModelRequest *request, const char *parent, const char *use_case, GError **error)
+should_retry_after_permission_prompt (ModelRequest *request, const char *parent, const char *use_case, GError **error)
 {
   static DexLimiter *dialogs;
   static GHashTable *pending;
@@ -1161,12 +1166,12 @@ authorize_session (ModelRequest *request, const char *parent, const char *use_ca
   key = g_strdup_printf ("%s/%s", xdp_app_info_get_id (request->app_info), capability);
   while ((existing = g_hash_table_lookup (pending, key)) != NULL)
     {
-      gboolean decided_by_owner;
-      decided_by_owner = dex_await_boolean (dex_future_first (dex_ref (closed),
-                                                              dex_ref (DEX_FUTURE (existing)), NULL), error);
-      if (decided_by_owner || *error)
-        return decided_by_owner;
-      /* The owner's request was closed. A live waiter can now show the dialog. */
+      PermissionPromptOutcome outcome;
+      outcome = dex_await_int (dex_future_first (dex_ref (closed), dex_ref (DEX_FUTURE (existing)), NULL), error);
+      if (*error)
+        return FALSE;
+      if (outcome == PERMISSION_PROMPT_DECISION_AVAILABLE)
+        return TRUE;
     }
   if (!dialogs)
     dialogs = dex_limiter_new (4);
@@ -1183,7 +1188,6 @@ authorize_session (ModelRequest *request, const char *parent, const char *use_ca
     goto release;
   if (json_object_has_member (current, "allowed"))
     {
-      /* Retry against the daemon's current decision, including denials. */
       retry = TRUE;
       goto release;
     }
@@ -1204,13 +1208,13 @@ release:
 done:
   g_hash_table_remove (pending, key);
   if (request->closed_seen)
-    dex_promise_resolve_boolean (finished, FALSE);
+    dex_promise_resolve_int (finished, PERMISSION_PROMPT_OWNER_CLOSED);
   else if (*error)
     dex_promise_reject (finished, g_error_copy (*error));
   else if (!retry)
     dex_promise_reject (finished, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Permission request closed"));
   else
-    dex_promise_resolve_boolean (finished, TRUE);
+    dex_promise_resolve_int (finished, PERMISSION_PROMPT_DECISION_AVAILABLE);
   return retry;
 }
 
@@ -1226,7 +1230,7 @@ model_session_open (ModelSession *session, ModelRequest *request,
   json_object_set_string_member (args, "use_case", session->use_case);
   json_object_set_string_member (args, "instructions", instructions);
   reply = create_daemon_session (request, args, &error);
-  if (!reply && !request->closed_seen && authorize_session (request, parent_window, session->use_case, &error))
+  if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, &error))
     reply = create_daemon_session (request, args, &error);
   if (reply)
     {
@@ -1377,7 +1381,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
                                    &error, XDP_ENTITLEMENT_VISION, 0))
         goto out;
       enabled = enable_image_input (request, session, args, &error);
-      if (!enabled && !request->closed_seen && authorize_session (request, session->parent_window, session->use_case, &error))
+      if (!enabled && !request->closed_seen && should_retry_after_permission_prompt (request, session->parent_window, session->use_case, &error))
         enabled = enable_image_input (request, session, args, &error);
       if (!enabled)
         goto out;
