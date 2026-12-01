@@ -374,6 +374,53 @@ class TestModelPortals:
         assert not daemon.calls["MeasureRequest"]
         assert not daemon.media
 
+    @pytest.mark.parametrize(
+        "xdp_app_info",
+        [
+            xdp.AppInfoFlatpak(
+                entitlements_version=1,
+                entitlements=[f"org.freedesktop.portal.{LANGUAGE}"],
+            )
+        ],
+        indirect=True,
+    )
+    def test_audio_prompt_with_language_entitlement(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        fd = _new_memfd("audio", b"fixture")
+        try:
+            response = xdp.Request(dbus_con, interface).call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json='[{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}]',
+                media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={},
+            )
+            assert response is not None
+            assert response.response == 0
+            assert len(daemon.calls["EnableAudioInput"]) == 1
+            daemon.failure = {
+                "error": "aileron.Inference.UnsupportedInput",
+                "parameters": {"reason": "audio unavailable"},
+            }
+            response = xdp.Request(dbus_con, interface).call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json='[{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}]',
+                media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={},
+            )
+            assert response is not None
+            assert (
+                response.results["error_name"]
+                == "org.freedesktop.portal.Error.UnsupportedInput"
+            )
+        finally:
+            daemon.failure = None
+            os.close(fd)
+            _close_session(session)
+
     def test_cancel_before_daemon_opens_media(self, daemon, portals, dbus_con):
         speech, session, _, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
@@ -446,7 +493,7 @@ class TestModelPortals:
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
         daemon.stall = "StreamTranscribe"
-        fd = _new_memfd("queued", b"audio")
+        fd = _new_memfd("queued", bytes(4))
         try:
             for _ in range(16):
                 speech.StreamTranscribe(session.handle, dbus.types.UnixFd(fd), {})
@@ -460,6 +507,15 @@ class TestModelPortals:
             assert response.response == 2
             assert response.results["error_name"] == "org.freedesktop.DBus.Error.Failed"
             assert len(daemon.calls["StreamTranscribe"]) == 1
+            batch = xdp.Request(dbus_con, speech).call(
+                "StreamTranscribeClips",
+                session_handle=session.handle,
+                audio_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={},
+            )
+            assert batch is not None
+            assert batch.results["error_name"] == "org.freedesktop.portal.Error.Failed"
+            assert batch.results["error"] == "Transcription failed"
             daemon.release.set()
             xdp.wait_for(lambda: len(daemon.media) == 16)
         finally:
@@ -895,6 +951,147 @@ class TestModelPortals:
             ("vision.image_to_text", False),
         ]
 
+    def test_mixed_media_checks_audio_after_image_consent(
+        self, daemon, portals, dbus_con, xdp_app_info
+    ):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        image = {"type": "input_image", "fd_index": 0, "mime_type": "image/png"}
+        audio = {"type": "input_audio", "fd_index": 1, "mime_type": "audio/wav"}
+        fd = _new_memfd("media", b"fixture")
+        daemon.prompt = True
+        daemon.permissions[(xdp_app_info.app_id, "vision.image_to_text")] = True
+        try:
+            for parts, count, allow_audio in (
+                ([image, image], 1, False),
+                ([audio, image, audio], 2, False),
+                ([audio, image, audio], 2, True),
+            ):
+                daemon.permissions[(xdp_app_info.app_id, "language.audio_input")] = (
+                    allow_audio
+                )
+                response = xdp.Request(dbus_con, interface).call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json=json.dumps([{"role": "user", "content": parts}]),
+                    media_fds=dbus.Array(
+                        [dbus.types.UnixFd(fd) for _ in range(count)], signature="h"
+                    ),
+                    options={},
+                )
+                assert response is not None
+                if count == 2 and not allow_audio:
+                    assert response.results["error_name"] == ACCESS_DENIED
+                    assert len(daemon.calls["StreamResponse"]) == 1
+                else:
+                    assert response.response == 0
+            daemon.permissions[(xdp_app_info.app_id, "vision.image_to_text")] = False
+            denied = xdp.Request(dbus_con, interface).call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json=json.dumps([audio, image]),
+                media_fds=dbus.Array(
+                    [dbus.types.UnixFd(fd), dbus.types.UnixFd(fd)], signature="h"
+                ),
+                options={},
+            )
+            assert denied is not None
+            assert denied.results["error_name"] == ACCESS_DENIED
+            assert len(daemon.calls["StreamResponse"]) == 2
+        finally:
+            os.close(fd)
+        assert len(daemon.calls["EnableImageInput"]) == 4
+        assert len(daemon.calls["EnableAudioInput"]) == 2
+        assert daemon.calls["EnableAudioInput"][0]["media_count"] == 2
+        _close_session(session)
+
+    @pytest.mark.parametrize("size", [0, 3, 32 * 1024 * 1024 + 4])
+    def test_clip_lengths_checked_before_dispatch(
+        self, daemon, portals, dbus_con, size
+    ):
+        interface, session, _, _ = _create_session(
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
+        )
+        fd = os.memfd_create("clip", os.MFD_ALLOW_SEALING)
+        try:
+            os.ftruncate(fd, size)
+            with _expect_dbus_error("org.freedesktop.portal.Error.InvalidArgument"):
+                xdp.Request(dbus_con, interface).call(
+                    "StreamTranscribeClips",
+                    session_handle=session.handle,
+                    audio_fds=dbus.Array(
+                        [dbus.types.UnixFd(fd), dbus.types.UnixFd(fd)], signature="h"
+                    ),
+                    options={},
+                )
+            assert not daemon.calls["StreamTranscribeClips"]
+        finally:
+            os.close(fd)
+            _close_session(session)
+
+    @pytest.mark.parametrize("kind", ["SafetyRefusal", "ContextWindowExceeded"])
+    def test_clip_error_preserves_type_without_backend_reason(
+        self, daemon, portals, dbus_con, kind
+    ):
+        interface, session, _, _ = _create_session(
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
+        )
+        fd = _new_memfd("clip", bytes(4))
+        daemon.failure = {
+            "error": f"aileron.Inference.{kind}",
+            "parameters": {"reason": "clip 0: private runtime diagnostic"},
+        }
+        try:
+            response = xdp.Request(dbus_con, interface).call(
+                "StreamTranscribeClips",
+                session_handle=session.handle,
+                audio_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={},
+            )
+            assert response is not None
+            assert (
+                response.results["error_name"] == f"org.freedesktop.portal.Error.{kind}"
+            )
+            assert response.results["error"].startswith("clip 0:")
+            assert "private" not in response.results["error"]
+        finally:
+            daemon.failure = None
+            os.close(fd)
+            _close_session(session)
+
+    def test_independent_clip_results(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
+        )
+        request = xdp.Request(dbus_con, interface)
+        fd = _new_memfd("clip", bytes(64))
+        try:
+            with _record_signals(
+                dbus_con,
+                SPOKEN_LANGUAGE,
+                ["ClipTranscriptionReceived", "TranscriptionReceived"],
+            ) as events:
+                response = request.call(
+                    "StreamTranscribeClips",
+                    session_handle=session.handle,
+                    audio_fds=dbus.Array(
+                        [dbus.types.UnixFd(fd), dbus.types.UnixFd(fd)], signature="h"
+                    ),
+                    options={},
+                )
+                assert response is not None
+                assert response.response == 0
+                assert _payloads(
+                    events["ClipTranscriptionReceived"], request, session
+                ) == [(0, "hello", False), (0, " world", True), (1, "", True)]
+                assert not events["TranscriptionReceived"]
+            assert not daemon.calls["EnableImageInput"]
+            assert not daemon.calls["EnableAudioInput"]
+        finally:
+            os.close(fd)
+        _close_session(session)
+
     def test_closed_prompt_owner_leaves_waiter_usable(
         self, daemon, portals, dbus_con, xdp_bin_path, tmp_path
     ):
@@ -1164,8 +1361,8 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal in (LANGUAGE, SPOKEN_LANGUAGE, VISION):
-            xdp.check_version(dbus_con, portal, 2 if portal == LANGUAGE else 1)
+        for portal, version in ((LANGUAGE, 3), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
+            xdp.check_version(dbus_con, portal, version)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
         xml = portal.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
@@ -2009,6 +2206,32 @@ class TestModelPortals:
         daemon.release.set()
         xdp.wait_for(lambda: bool(daemon.calls["EndSession"]))
         assert daemon.calls["EndSession"] == [{"session_id": "private-id"}]
+
+    def test_session_close_cancels_clip_batch(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
+        )
+        daemon.stall = "StreamTranscribeClips"
+        fd = _new_memfd("pending", bytes(4))
+        try:
+            with _close_when(
+                session, lambda: bool(daemon.calls["StreamTranscribeClips"])
+            ):
+                response = xdp.Request(dbus_con, interface).call(
+                    "StreamTranscribeClips",
+                    session_handle=session.handle,
+                    audio_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                    options={},
+                )
+            assert response is not None
+            assert response.response == 1
+            assert (
+                response.results["error_name"]
+                == "org.freedesktop.portal.Error.Cancelled"
+            )
+        finally:
+            daemon.release.set()
+            os.close(fd)
 
     @pytest.mark.parametrize("close_session", [True, False])
     def test_cancel_stalled_stream(self, daemon, portals, dbus_con, close_session):

@@ -107,6 +107,10 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
             yield {"embedding": [0.25, 0.75], "embedding_pipeline_id": "pipeline-1"}
         elif method == "StreamClassify":
             yield {"answers_json": '{"urgent":{"type":"noul","noul":0.95}}'}
+        elif method == "StreamTranscribeClips":
+            yield {"clip_index": 0, "token": "hello", "clip_done": False}
+            yield {"clip_index": 0, "token": " world", "clip_done": True}
+            yield {"clip_index": 1, "token": "", "clip_done": True}
         elif method in ("StreamDescribe", "StreamOcr", "StreamTranscribe"):
             yield {
                 "token": {
@@ -169,6 +173,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
             "CancelRequest",
             "Prewarm",
             "EnableImageInput",
+            "EnableAudioInput",
             "SetAppPermission",
         ):
             yield {}
@@ -209,7 +214,11 @@ class Handler(socketserver.BaseRequestHandler):
                 )
         replies: list[dict[str, object]]
         decision: bool | None = True
-        if server.prompt and method in ("CreateSession", "EnableImageInput"):
+        if server.prompt and method in (
+            "CreateSession",
+            "EnableImageInput",
+            "EnableAudioInput",
+        ):
             if method == "CreateSession":
                 app_id, capability = params["app_id"], params["use_case"]
                 if (
@@ -222,7 +231,11 @@ class Handler(socketserver.BaseRequestHandler):
             else:
                 app_id, capability = (
                     server.session_apps[params["session_id"]],
-                    "vision.image_to_text",
+                    (
+                        "vision.image_to_text"
+                        if method == "EnableImageInput"
+                        else "language.audio_input"
+                    ),
                 )
             decision = server.permissions.get((app_id, capability))
         if method == "SetAppPermission":

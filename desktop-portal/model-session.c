@@ -29,7 +29,7 @@ struct _ModelSession
   char *use_case;
   char *daemon_id;
   char *parent_window;
-  gboolean image_input_enabled;
+  unsigned enabled_prompt_media;
   DexLimiter *inference_slot;
   gboolean synthesizing;
   DexFuture *cancelling;
@@ -97,6 +97,14 @@ public_model_error (const GError *error)
 {
   g_autoptr(GError) copy = g_error_copy (error);
   g_autofree char *name = g_dbus_error_get_remote_error (copy);
+
+  if (g_strcmp0 (name, "aileron.Inference.UnsupportedInput") == 0)
+    {
+      g_dbus_error_strip_remote_error (copy);
+      g_debug ("Unsupported model input: %s", copy->message);
+      return g_error_new_literal (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_UNSUPPORTED_INPUT,
+                                  "The assigned profile does not support this input");
+    }
 
   if (g_strcmp0 (name, "aileron.Inference.PermissionDenied") == 0)
     return g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.AccessDenied",
@@ -787,8 +795,10 @@ model_request_on_closed (GObject      *object,
                                            "Request closed"));
   if (request->session_closed_seen && !request->request_closed_seen)
     {
-      g_autoptr(GError) error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                                                     "Session closed");
+      g_autoptr(GError) error = NULL;
+
+      error = g_error_new_literal (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_CANCELLED,
+                                   "Session closed");
       model_request_emit_error (request, error);
     }
 }
@@ -1042,6 +1052,7 @@ prompt_permission (ModelRequest *request, const char *parent, const char *capabi
     { "speech.translate", N_("Allow %s to translate speech into English?") },
     { "speech.synthesize", N_("Allow %s to synthesize speech?") },
     { "vision.image_to_text", N_("Allow %s to generate text from images?") },
+    { "language.audio_input", N_("Allow %s to use audio in language prompts?") },
     { "vision.detect", N_("Allow %s to detect objects in images?") },
     { "vision.segment", N_("Allow %s to segment objects in images?") },
     { "vision.depth", N_("Allow %s to estimate depth in images?") },
@@ -1297,8 +1308,18 @@ claim_media_slot (unsigned *pool, GError **error)
   return TRUE;
 }
 
+static const char *
+generation_input (JsonObject *args)
+{
+  const char *key;
+
+  key = json_object_has_member (args, "input_json") ? "input_json" : "prompt";
+  return json_object_get_string_member (args, key);
+}
+
 static gboolean
-enable_image_input (ModelRequest *request, ModelSession *session, JsonObject *generation, GError **error)
+enable_media_input (ModelRequest *request, ModelSession *session, JsonObject *generation,
+                    const char *method, GError **error)
 {
   g_autoptr(JsonObject) args = NULL;
   g_autoptr(JsonObject) reply = NULL;
@@ -1307,19 +1328,121 @@ enable_image_input (ModelRequest *request, ModelSession *session, JsonObject *ge
   args = json_object_new ();
   json_object_set_string_member (args, "session_id", session->daemon_id);
   json_object_set_int_member (args, "media_count", json_array_get_length (json_object_get_array_member (generation, "media_paths")));
-  json_object_set_string_member (args, "input_json", json_object_get_string_member (generation,
-    json_object_has_member (generation, "input_json") ? "input_json" : "prompt"));
+  json_object_set_string_member (args, "input_json", generation_input (generation));
   deadline = dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
                                dex_timeout_new_seconds (30), NULL);
-  reply = model_varlink_unary ("aileron.Inference.EnableImageInput", args, deadline, error);
+  reply = model_varlink_unary (method, args, deadline, error);
   return reply != NULL;
+}
+
+enum {
+  PROMPT_IMAGE = 1 << 0,
+  PROMPT_AUDIO = 1 << 1,
+};
+
+static unsigned
+classify_part (JsonNode *node)
+{
+  const char *type;
+
+  if (!node || !JSON_NODE_HOLDS_OBJECT (node))
+    return 0;
+  type = json_object_get_string_member_with_default (json_node_get_object (node), "type", "");
+  if (g_str_equal (type, "input_image"))
+    return PROMPT_IMAGE;
+  if (g_str_equal (type, "input_audio"))
+    return PROMPT_AUDIO;
+  return 0;
+}
+
+static unsigned
+classify_prompt_media (JsonObject *args, GError **error)
+{
+  g_autoptr(JsonParser) parser = NULL;
+  JsonNode *root;
+  unsigned kinds = 0;
+
+  parser = json_parser_new ();
+  if (!json_parser_load_from_data (parser, generation_input (args), -1, NULL))
+    {
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR,
+                           XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT, "Invalid media prompt JSON");
+      return 0;
+    }
+  root = json_parser_get_root (parser);
+  if (root && JSON_NODE_HOLDS_ARRAY (root))
+    {
+      JsonArray *items;
+
+      items = json_node_get_array (root);
+      for (size_t i = 0; i < json_array_get_length (items); i++)
+        {
+          JsonNode *item;
+          JsonNode *content;
+
+          item = json_array_get_element (items, i);
+          if (!JSON_NODE_HOLDS_OBJECT (item))
+            continue;
+          content = json_object_get_member (json_node_get_object (item), "content");
+          if (content && JSON_NODE_HOLDS_ARRAY (content))
+            {
+              JsonArray *parts;
+
+              parts = json_node_get_array (content);
+              for (size_t j = 0; j < json_array_get_length (parts); j++)
+                kinds |= classify_part (json_array_get_element (parts, j));
+            }
+          else
+            kinds |= classify_part (item);
+        }
+    }
+  if (kinds == 0)
+    g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR,
+                         XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT, "Missing media content parts");
+  return kinds;
+}
+
+static gboolean
+authorize_prompt_media (ModelRequest *request, ModelSession *session, JsonObject *args,
+                        unsigned kinds, GError **error)
+{
+  static const struct {
+    unsigned kind;
+    const char *method;
+  } media[] = {
+    { PROMPT_IMAGE, "aileron.Inference.EnableImageInput" },
+    { PROMPT_AUDIO, "aileron.Inference.EnableAudioInput" },
+  };
+  if (kinds & PROMPT_IMAGE)
+    {
+      if (!xdp_context_is_experimental_portal_enabled (request->context, "Vision1"))
+        {
+          g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_NOT_ALLOWED,
+                               "Vision1 is disabled");
+          return FALSE;
+        }
+      if (!xdp_entitlements_check (xdp_app_info_get_entitlements (request->app_info), error,
+                                   XDP_ENTITLEMENT_VISION, 0))
+        return FALSE;
+    }
+  for (size_t i = 0; i < G_N_ELEMENTS (media); i++)
+    {
+      if (!(kinds & media[i].kind))
+        continue;
+      const char *method = media[i].method;
+      if (!enable_media_input (request, session, args, method, error) &&
+          (request->closed_seen || !should_retry_after_permission_prompt (request, session->parent_window, session->use_case, error) ||
+           !enable_media_input (request, session, args, method, error)))
+        return FALSE;
+    }
+  return TRUE;
 }
 
 void
 model_request_run (ModelRequest *request, ModelSession *session, const char *method, JsonObject *args)
 {
   static DexLimiter *background;
-  static unsigned active_prewarm, media_calls, pending_image_calls;
+  static unsigned active_prewarm, media_calls, pending_media_calls;
   DexLimiter *workers = data_workers ();
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) results = NULL;
@@ -1328,6 +1451,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   gboolean prewarming = g_str_equal (method, "Prewarm");
   gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE;
   unsigned *media_slot = NULL;
+  unsigned prompt_media = 0;
   DexFuture *closed = DEX_FUTURE (request->closed);
   JsonNode *options = json_object_get_member (args, "options");
 
@@ -1337,8 +1461,14 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   if (request->has_media)
     {
       unsigned *pool = &media_calls;
-      if (json_object_has_member (args, "media_paths") && !session->image_input_enabled)
-        pool = &pending_image_calls;
+      if (json_object_has_member (args, "media_paths") && !g_str_equal (method, "StreamTranscribeClips"))
+        {
+          prompt_media = classify_prompt_media (args, &error);
+          if (!prompt_media)
+            goto out;
+          if (prompt_media & ~session->enabled_prompt_media)
+            pool = &pending_media_calls;
+        }
       if (!claim_media_slot (pool, &error))
         goto out;
       media_slot = pool;
@@ -1368,29 +1498,16 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (session->inference_slot), NULL), &error))
     goto out;
   request->session_slot = session->inference_slot;
-  if (request->has_media && json_object_has_member (args, "media_paths"))
+  if (prompt_media)
     {
-      gboolean enabled;
-      if (!xdp_context_is_experimental_portal_enabled (request->context, "Vision1"))
-        {
-          g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_NOT_ALLOWED,
-                               "Vision1 is disabled");
-          goto out;
-        }
-      if (!xdp_entitlements_check (xdp_app_info_get_entitlements (request->app_info),
-                                   &error, XDP_ENTITLEMENT_VISION, 0))
+      if (!authorize_prompt_media (request, session, args, prompt_media, &error))
         goto out;
-      enabled = enable_image_input (request, session, args, &error);
-      if (!enabled && !request->closed_seen && should_retry_after_permission_prompt (request, session->parent_window, session->use_case, &error))
-        enabled = enable_image_input (request, session, args, &error);
-      if (!enabled)
-        goto out;
-      session->image_input_enabled = TRUE;
-      if (media_slot == &pending_image_calls)
+      session->enabled_prompt_media |= prompt_media;
+      if (media_slot == &pending_media_calls)
         {
           if (!claim_media_slot (&media_calls, &error))
             goto out;
-          pending_image_calls--;
+          pending_media_calls--;
           media_slot = &media_calls;
         }
     }
@@ -1460,7 +1577,11 @@ out:
   if (request->request_closed_seen || model_request_cancel_if_session_closed (request))
     return;
   if (error)
-    model_request_emit_error (request, error);
+    {
+      if (g_str_equal (method, "StreamTranscribeClips"))
+        model_report_clip_error (&error, json_array_get_length (json_object_get_array_member (args, "media_paths")));
+      model_request_emit_error (request, error);
+    }
   else
     xdp_request_dex_emit_response (request->request, XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS, results);
 }
