@@ -57,11 +57,12 @@ static const char * const language_generation_use_cases[] = {
   "language.summarize",
   "language.translate",
   "language.rephrase",
-  "language.classify",
   "language.extract",
   "language.analyze",
   NULL,
 };
+
+static const char * const language_classify_use_cases[] = { "language.classify", NULL };
 
 static const char * const language_embed_use_cases[] = {
   "language.embed",
@@ -553,11 +554,13 @@ handle_language_stream_submit_tool_results_guided (
 }
 
 static gboolean
-handle_language_stream_embed (XdpDbusLanguage1      *object,
-                              GDBusMethodInvocation *invocation,
-                              const char            *arg_session_handle,
-                              const char            *arg_text,
-                              GVariant              *arg_options)
+run_text_request (XdpDbusLanguage1      *object,
+                  GDBusMethodInvocation *invocation,
+                  const char            *arg_session_handle,
+                  GVariant              *arg_options,
+                  const char            *method,
+                  const char * const    *use_cases,
+                  JsonObject            *args)
 {
   Language *language = (Language *) object;
   XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
@@ -574,8 +577,8 @@ handle_language_stream_embed (XdpDbusLanguage1      *object,
 
   if (!model_session_ensure_use_case (invocation,
                                       session,
-                                      "StreamEmbed",
-                                      language_embed_use_cases))
+                                      method,
+                                      use_cases))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
   options = model_request_options_from_vardict (arg_options, &error);
@@ -597,15 +600,135 @@ handle_language_stream_embed (XdpDbusLanguage1      *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
-  g_autoptr(JsonObject) args = json_object_new ();
   json_object_set_object_member (args, "options", g_steal_pointer (&options));
-  json_object_set_string_member (args, "text", arg_text);
-  xdp_dbus_language1_complete_stream_embed (object,
-                                           invocation,
-                                           model_request_get_handle (request));
-  model_request_run (request, session, "StreamEmbed", args);
-
+  g_dbus_method_invocation_return_value (invocation, g_variant_new ("(o)", model_request_get_handle (request)));
+  model_request_run (request, session, method, args);
   return G_DBUS_METHOD_INVOCATION_HANDLED;
+}
+
+static gboolean
+has_text (const char *text)
+{
+  if (text == NULL)
+    return FALSE;
+
+  for (; *text; text = g_utf8_next_char (text))
+    if (!g_unichar_isspace (g_utf8_get_char (text)))
+      return TRUE;
+
+  return FALSE;
+}
+
+static gboolean
+valid_question (JsonObject *question)
+{
+  const char *type;
+  JsonNode *criteria;
+  JsonObjectIter iter;
+  const char *label;
+  JsonNode *description;
+
+  if (!has_text (json_object_get_string_member_with_default (question, "instructions", NULL)))
+    return FALSE;
+
+  type = json_object_get_string_member_with_default (question, "type", NULL);
+  criteria = json_object_get_member (question, "criteria");
+  if (g_strcmp0 (type, "noul") == 0)
+    {
+      JsonObject *options;
+
+      if (criteria == NULL || JSON_NODE_HOLDS_NULL (criteria))
+        return TRUE;
+      if (!JSON_NODE_HOLDS_OBJECT (criteria))
+        return FALSE;
+      options = json_node_get_object (criteria);
+      return json_object_get_size (options) == 2 &&
+             json_object_get_string_member_with_default (options, "true", NULL) != NULL &&
+             json_object_get_string_member_with_default (options, "false", NULL) != NULL;
+    }
+  if (g_strcmp0 (type, "score") == 0 && criteria != NULL && JSON_NODE_HOLDS_ARRAY (criteria))
+    {
+      JsonArray *levels;
+      size_t length;
+
+      levels = json_node_get_array (criteria);
+      length = json_array_get_length (levels);
+      if (length < 2 || length > 10)
+        return FALSE;
+      for (size_t i = 0; i < length; i++)
+        if (json_node_get_value_type (json_array_get_element (levels, i)) != G_TYPE_STRING)
+          return FALSE;
+      return TRUE;
+    }
+  if (g_strcmp0 (type, "choice") != 0 || criteria == NULL || !JSON_NODE_HOLDS_OBJECT (criteria) ||
+      json_object_get_size (json_node_get_object (criteria)) < 2 ||
+      json_object_get_size (json_node_get_object (criteria)) > 52)
+    return FALSE;
+  json_object_iter_init (&iter, json_node_get_object (criteria));
+  while (json_object_iter_next (&iter, &label, &description))
+    if (!has_text (label) || (!JSON_NODE_HOLDS_NULL (description) &&
+                              json_node_get_value_type (description) != G_TYPE_STRING))
+      return FALSE;
+  return TRUE;
+}
+
+static gboolean
+valid_questions (const char *json)
+{
+  g_autoptr(JsonNode) root = NULL;
+  JsonObjectIter iter;
+  const char *name;
+  JsonNode *question;
+
+  root = json_from_string (json, NULL);
+  if (root == NULL || !JSON_NODE_HOLDS_OBJECT (root) || json_object_get_size (json_node_get_object (root)) == 0)
+    return FALSE;
+  json_object_iter_init (&iter, json_node_get_object (root));
+  while (json_object_iter_next (&iter, &name, &question))
+    if (!has_text (name) || !JSON_NODE_HOLDS_OBJECT (question) ||
+        !valid_question (json_node_get_object (question)))
+      return FALSE;
+  return TRUE;
+}
+
+static gboolean
+handle_language_stream_embed (XdpDbusLanguage1      *object,
+                              GDBusMethodInvocation *invocation,
+                              const char            *session,
+                              const char            *text,
+                              GVariant              *options)
+{
+  g_autoptr(JsonObject) args = NULL;
+
+  args = json_object_new ();
+  json_object_set_string_member (args, "text", text);
+  return run_text_request (object, invocation, session, options, "StreamEmbed",
+                           language_embed_use_cases, args);
+}
+
+static gboolean
+handle_language_stream_classify (XdpDbusLanguage1      *object,
+                                 GDBusMethodInvocation *invocation,
+                                 const char            *session,
+                                 const char            *text,
+                                 const char            *questions_json,
+                                 GVariant              *options)
+{
+  g_autoptr(JsonObject) args = NULL;
+
+  if (!has_text (text) || !valid_questions (questions_json))
+    {
+      g_dbus_method_invocation_return_error_literal (invocation, XDG_DESKTOP_PORTAL_ERROR,
+                                                     XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                                     "Classification requires text and a non-empty questions object");
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
+
+  args = json_object_new ();
+  json_object_set_string_member (args, "text", text);
+  json_object_set_string_member (args, "questions_json", questions_json);
+  return run_text_request (object, invocation, session, options, "StreamClassify",
+                           language_classify_use_cases, args);
 }
 
 static void
@@ -620,6 +743,7 @@ language_iface_init (XdpDbusLanguage1Iface *iface)
   iface->handle_stream_respond_guided = handle_language_stream_respond_guided;
   iface->handle_stream_submit_tool_results_guided = handle_language_stream_submit_tool_results_guided;
   iface->handle_stream_embed = handle_language_stream_embed;
+  iface->handle_stream_classify = handle_language_stream_classify;
 }
 
 static void
@@ -654,7 +778,7 @@ language_new (XdpContext *context)
   language->context = context;
   language->sessions = model_session_store_new ();
 
-  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 1);
+  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 2);
 
   return language;
 }

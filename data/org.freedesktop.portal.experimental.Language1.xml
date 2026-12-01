@@ -46,8 +46,8 @@
       ``background``. Background requests may be delayed, deprioritized,
       preempted, or cancelled to protect interactive work and reduce system
       pressure. Language hints only affect ``language.translate`` sessions.
-      StreamEmbed accepts only ``execution_mode`` besides standard request
-      options.
+      StreamClassify and StreamEmbed accept only ``execution_mode`` besides
+      standard request options.
 
       Generation options include optional ``thinking`` (``auto``, ``on``, ``off``),
       ``reasoning_effort`` (a model-supported string), and ``include_reasoning``
@@ -339,6 +339,49 @@
       <arg type="o" name="session_handle" direction="in"/>
       <arg type="s" name="text" direction="in"/>
       <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QVariantMap"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="o" name="handle" direction="out"/>
+    </method>
+
+    <!--
+        StreamClassify:
+        @session_handle: A ``language.classify`` session
+        @text: Text state to evaluate
+        @questions_json: JSON object mapping names to System One questions
+        @options: Optional handle_token and execution_mode
+        @handle: Request handle
+
+        Supply non-blank text and a non-empty object of named questions.
+        Each name and each question's ``instructions`` must be a non-blank
+        string. The question's ``type`` determines its ``criteria``:
+
+        * ``choice``: an object with 2 to 52 non-blank labels as keys.
+          Each value is a description string or null.
+        * ``noul`` (yes/no): omit criteria or use null for the default.
+          To describe the alternatives, supply an object with exactly the
+          keys ``true`` and ``false``, each mapped to a description string.
+        * ``score``: an array of 2 to 10 description strings ordered from
+          lowest to highest level.
+
+        Since version 2 of Language1, the successful Request::Response contains
+        ``answers_json`` (``s``), a JSON object keyed by question name.
+        A choice answer contains the selected ``choice`` and per-label
+        probabilities. A ``noul`` answer gives the probability of true.
+        A ``score`` answer contains the expected zero-based level and
+        per-level probabilities. For both choice and score, ``confidence`` is
+        a number from 0 to 1. Choice probabilities map label strings to
+        probabilities. Score probabilities and the legend use decimal index
+        strings as keys, for example:
+        ``{"priority":{"type":"score","score":0.75,"confidence":0.5,"legend":{"0":"low","1":"high"},"probabilities":{"0":0.25,"1":0.75}}}``.
+        For example, a yes/no question named urgent
+        can return ``{"urgent":{"type":"noul","noul":0.95}}``. All decisions
+        are returned together.
+    -->
+    <method name="StreamClassify">
+      <arg type="o" name="session_handle" direction="in"/>
+      <arg type="s" name="text" direction="in"/>
+      <arg type="s" name="questions_json" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In3" value="QVariantMap"/>
       <arg type="a{sv}" name="options" direction="in"/>
       <arg type="o" name="handle" direction="out"/>
     </method>

@@ -338,6 +338,18 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
   g_autoptr(GVariant) payload = NULL;
   if (g_str_equal (s->method, "Prewarm"))
     return TRUE;
+  if (g_str_equal (s->method, "StreamClassify"))
+    {
+      const char *answers;
+      g_auto(GVariantDict) dict = G_VARIANT_DICT_INIT (NULL);
+
+      answers = json_object_get_string_member_with_default (reply, "answers_json", NULL);
+      if (!answers || !final)
+        return invalid (error, "Missing terminal classification answers");
+      g_variant_dict_insert (&dict, "answers_json", "s", answers);
+      s->results = g_variant_ref_sink (g_variant_dict_end (&dict));
+      return TRUE;
+    }
   if (g_str_equal (s->method, "MeasureRequest"))
     return measurement_reply (s, reply, error);
   if (g_str_equal (s->method, "GetReasoningCapabilities"))

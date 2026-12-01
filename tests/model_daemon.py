@@ -105,6 +105,8 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
             yield {"event": {"kind": "completed", "finish_reason": "tool_calls"}}
         elif method == "StreamEmbed":
             yield {"embedding": [0.25, 0.75], "embedding_pipeline_id": "pipeline-1"}
+        elif method == "StreamClassify":
+            yield {"answers_json": '{"urgent":{"type":"noul","noul":0.95}}'}
         elif method in ("StreamDescribe", "StreamOcr", "StreamTranscribe"):
             yield {
                 "token": {

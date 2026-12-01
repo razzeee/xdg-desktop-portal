@@ -1165,7 +1165,7 @@ class TestModelPortals:
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
         for portal in (LANGUAGE, SPOKEN_LANGUAGE, VISION):
-            xdp.check_version(dbus_con, portal, 1)
+            xdp.check_version(dbus_con, portal, 2 if portal == LANGUAGE else 1)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
         xml = portal.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
@@ -1579,6 +1579,56 @@ class TestModelPortals:
         assert _payloads(signals["GuidedToolCallsReceived"], request, session) == [
             ([], True)
         ]
+
+    def test_language_stream_classify(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.classify"
+        )
+        questions = json.dumps(
+            {"urgent": {"type": "noul", "instructions": "Is it urgent?"}}
+        )
+        too_many_choices = {
+            "type": "choice",
+            "instructions": "Pick",
+            "criteria": dict.fromkeys(map(str, range(53))),
+        }
+        for text, invalid_questions in [
+            (" ", questions),
+            ("test", json.dumps({"q": too_many_choices})),
+            ("test", "{"),
+            ("test", "[]"),
+            ("test", "{}"),
+            ("test", '{"urgent":null}'),
+            (
+                "test",
+                '{"q":{"type":"choice","instructions":"Pick","criteria":{"a":2,"b":null}}}',
+            ),
+        ]:
+            with _expect_dbus_error(INVALID_ARGUMENT):
+                interface.StreamClassify(session.handle, text, invalid_questions, {})
+        assert not daemon.calls["StreamClassify"]
+        response = xdp.Request(dbus_con, interface).call(
+            "StreamClassify",
+            session_handle=session.handle,
+            text="Reply immediately",
+            questions_json=questions,
+            options={},
+        )
+        assert response is not None
+        assert response.response == 0
+        assert json.loads(response.results["answers_json"]) == {
+            "urgent": {"type": "noul", "noul": 0.95}
+        }
+        assert daemon.calls["StreamClassify"][0]["questions_json"] == questions
+        with _expect_dbus_error(INVALID_ARGUMENT):
+            interface.StreamResponse(
+                session.handle, "[]", dbus.Array([], signature="h"), {}
+            )
+        assert not daemon.calls["StreamResponse"]
+        _close_session(session)
+        with _expect_dbus_error(ACCESS_DENIED):
+            interface.StreamClassify(session.handle, "test", questions, {})
+        assert len(daemon.calls["StreamClassify"]) == 1
 
     def test_language_stream_embed(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
