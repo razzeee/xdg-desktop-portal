@@ -15,6 +15,7 @@
 #include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
+#include "xdp-entitlements.h"
 #include "xdp-utils.h"
 
 #define MODEL_POINT_PROMPTS_TYPE ((const GVariantType *) "a(ddb)")
@@ -27,6 +28,8 @@ struct _ModelSession
   XdpSessionDex *session;
   char *use_case;
   char *daemon_id;
+  char *parent_window;
+  gboolean image_input_enabled;
   DexLimiter *inference_slot;
   gboolean synthesizing;
   DexFuture *cancelling;
@@ -94,6 +97,10 @@ public_model_error (const GError *error)
 {
   g_autoptr(GError) copy = g_error_copy (error);
   g_autofree char *name = g_dbus_error_get_remote_error (copy);
+
+  if (g_strcmp0 (name, "aileron.Inference.PermissionDenied") == 0)
+    return g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.AccessDenied",
+                                            "Model permission denied");
 
   if (name && (g_str_has_prefix (name, "aileron.") ||
                g_str_has_prefix (name, "org.varlink.")))
@@ -268,6 +275,7 @@ model_session_finalize (GObject *object)
   ModelSession *session = MODEL_SESSION (object);
 
   g_clear_pointer (&session->use_case, g_free);
+  g_clear_pointer (&session->parent_window, g_free);
   g_clear_pointer (&session->daemon_id, g_free);
   g_clear_pointer (&session->inference_slot, dex_unref);
 
@@ -965,6 +973,8 @@ model_request_emit_error (ModelRequest *request,
   remote_error = g_dbus_error_get_remote_error (public_error);
   if (remote_error)
     g_dbus_error_strip_remote_error (public_error);
+  else if (public_error->domain == XDG_DESKTOP_PORTAL_ERROR)
+    remote_error = g_dbus_error_encode_gerror (public_error);
 
   g_variant_builder_add (&results,
                          "{sv}",
@@ -1021,11 +1031,50 @@ model_request_emit_session_response (ModelRequest  *request,
 
 /* Use an explicit choice: dismissing a dialog must not record a denial. */
 static gboolean
-prompt_permission (ModelRequest *request, const char *parent, const char *use_case,
+prompt_permission (ModelRequest *request, const char *parent, const char *capability, const char *use_case,
                    gboolean *allowed, GError **error)
 {
   const char *app = xdp_app_info_get_id (request->app_info);
-  g_autofree char *text = g_strdup_printf (_("Allow %s to use %s with a local model?"), app, use_case);
+  static const struct { const char *id; const char *question; } permissions[] = {
+    { "language.generate", N_("Allow %s to generate text with a local model?") },
+    { "language.embed", N_("Allow %s to compute text embeddings?") },
+    { "speech.transcribe", N_("Allow %s to transcribe speech?") },
+    { "speech.translate", N_("Allow %s to translate speech into English?") },
+    { "speech.synthesize", N_("Allow %s to synthesize speech?") },
+    { "vision.image_to_text", N_("Allow %s to generate text from images?") },
+    { "vision.detect", N_("Allow %s to detect objects in images?") },
+    { "vision.segment", N_("Allow %s to segment objects in images?") },
+    { "vision.depth", N_("Allow %s to estimate depth in images?") },
+  };
+  g_autofree char *text = NULL;
+  for (size_t i = 0; i < G_N_ELEMENTS (permissions); i++)
+    if (g_str_equal (permissions[i].id, capability))
+      text = g_strdup_printf (_(permissions[i].question), app);
+  if (!text)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Unknown model capability");
+      return FALSE;
+    }
+  if (g_str_equal (capability, "language.generate"))
+    {
+      static const struct { const char *id; const char *label; } tasks[] = {
+        { "language.summarize", N_("Summarize text") },
+        { "language.translate", N_("Translate text") },
+        { "language.rephrase", N_("Rewrite text") },
+        { "language.classify", N_("Classify text") },
+        { "language.extract", N_("Extract information") },
+        { "language.analyze", N_("Analyze text") },
+      };
+      const char *label = use_case;
+      g_autofree char *question = NULL;
+
+      for (size_t i = 0; i < G_N_ELEMENTS (tasks); i++)
+        if (g_str_equal (tasks[i].id, use_case))
+          label = _(tasks[i].label);
+      question = g_steal_pointer (&text);
+      text = g_strdup_printf (_("%s\n\nRequested task: %s\nThis permission covers summaries, translations, rewrites and other generated text."),
+                              question, label);
+    }
   const char *xid = g_str_has_prefix (parent, "x11:") ? parent + 4 : NULL;
   g_autofree char *attach = xid ? g_strdup_printf ("--attach=%s", xid) : NULL;
   const char *title = _("Aileron Permission Request");
@@ -1081,38 +1130,92 @@ create_daemon_session (ModelRequest *request, JsonObject *args, GError **error)
   return reply;
 }
 
+typedef enum {
+  PERMISSION_PROMPT_OWNER_CLOSED,
+  PERMISSION_PROMPT_DECISION_AVAILABLE,
+} PermissionPromptOutcome;
+
 static gboolean
-authorize_session (ModelRequest *request, const char *parent, const char *use_case, GError **error)
+should_retry_after_permission_prompt (ModelRequest *request, const char *parent, const char *use_case, GError **error)
 {
   static DexLimiter *dialogs;
+  static GHashTable *pending;
+  g_autofree char *key = NULL;
+  g_autoptr(DexPromise) finished = NULL;
   gboolean allowed = FALSE;
+  gboolean retry = FALSE;
   DexFuture *closed = DEX_FUTURE (request->closed);
+  g_autofree char *name = NULL;
+  g_autofree char *capability = NULL;
+  g_autoptr(JsonObject) lookup = NULL;
+  g_autoptr(JsonObject) current = NULL;
+  g_autoptr(DexFuture) lookup_deadline = NULL;
+  g_autoptr(JsonObject) saved = NULL;
+  g_autoptr(DexFuture) deadline = NULL;
+  DexPromise *existing;
+  gboolean decided;
+  name = g_dbus_error_get_remote_error (*error);
+  if (g_strcmp0 (name, "aileron.Inference.PermissionPromptRequired") != 0)
+    return FALSE;
+  g_dbus_error_strip_remote_error (*error);
+  capability = g_strdup ((*error)->message);
+  g_clear_error (error);
 
+  if (!pending)
+    pending = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, dex_unref);
+  key = g_strdup_printf ("%s/%s", xdp_app_info_get_id (request->app_info), capability);
+  while ((existing = g_hash_table_lookup (pending, key)) != NULL)
+    {
+      PermissionPromptOutcome outcome;
+      outcome = dex_await_int (dex_future_first (dex_ref (closed), dex_ref (DEX_FUTURE (existing)), NULL), error);
+      if (*error)
+        return FALSE;
+      if (outcome == PERMISSION_PROMPT_DECISION_AVAILABLE)
+        return TRUE;
+    }
   if (!dialogs)
     dialogs = dex_limiter_new (4);
+  finished = dex_promise_new ();
+  g_hash_table_insert (pending, g_strdup (key), dex_ref (finished));
   if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (dialogs), NULL), error))
-    return FALSE;
-  gboolean decided = prompt_permission (request, parent, use_case, &allowed, error);
-  if (!decided || request->closed_seen)
+    goto done;
+  lookup = json_object_new ();
+  json_object_set_string_member (lookup, "app_id", xdp_app_info_get_id (request->app_info));
+  json_object_set_string_member (lookup, "capability", capability);
+  lookup_deadline = dex_future_first (dex_ref (closed), dex_timeout_new_seconds (30), NULL);
+  current = model_varlink_unary ("aileron.Permissions.GetAppPermission", lookup, lookup_deadline, error);
+  if (!current)
+    goto release;
+  if (json_object_has_member (current, "allowed"))
     {
-      dex_limiter_release (dialogs);
-      return FALSE;
+      retry = TRUE;
+      goto release;
     }
+  decided = prompt_permission (request, parent, capability, use_case, &allowed, error);
+  if (!decided || request->closed_seen)
+    goto release;
 
-  g_autoptr(JsonObject) permission = json_object_new ();
-  json_object_set_string_member (permission, "app_id", xdp_app_info_get_id (request->app_info));
-  json_object_set_string_member (permission, "use_case", use_case);
-  json_object_set_boolean_member (permission, "allowed", allowed);
-  g_autoptr(DexFuture) deadline = dex_future_first (dex_ref (closed), dex_timeout_new_seconds (30), NULL);
-  g_autoptr(JsonObject) saved = model_varlink_unary ("aileron.Permissions.SetAppPermission",
-                                                     permission, deadline, error);
-  dex_limiter_release (dialogs);
-  if (!saved || request->closed_seen)
-    return FALSE;
-  if (!allowed)
+  json_object_set_boolean_member (lookup, "allowed", allowed);
+  json_object_set_boolean_member (lookup, "only_if_unset", TRUE);
+  deadline = dex_future_first (dex_ref (closed), dex_timeout_new_seconds (30), NULL);
+  saved = model_varlink_unary ("aileron.Permissions.SetAppPermission", lookup, deadline, error);
+  retry = saved && !request->closed_seen && allowed;
+  if (!retry && !*error)
     g_dbus_error_set_dbus_error (error, "aileron.Inference.PermissionDenied",
                                  "aileron.Inference.PermissionDenied", NULL);
-  return allowed;
+release:
+  dex_limiter_release (dialogs);
+done:
+  g_hash_table_remove (pending, key);
+  if (request->closed_seen)
+    dex_promise_resolve_int (finished, PERMISSION_PROMPT_OWNER_CLOSED);
+  else if (*error)
+    dex_promise_reject (finished, g_error_copy (*error));
+  else if (!retry)
+    dex_promise_reject (finished, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Permission request closed"));
+  else
+    dex_promise_resolve_int (finished, PERMISSION_PROMPT_DECISION_AVAILABLE);
+  return retry;
 }
 
 gboolean
@@ -1127,18 +1230,11 @@ model_session_open (ModelSession *session, ModelRequest *request,
   json_object_set_string_member (args, "use_case", session->use_case);
   json_object_set_string_member (args, "instructions", instructions);
   reply = create_daemon_session (request, args, &error);
-  if (!reply && !request->closed_seen)
-    {
-      g_autofree char *name = g_dbus_error_get_remote_error (error);
-      if (g_strcmp0 (name, "aileron.Inference.PermissionPromptRequired") == 0)
-        {
-          g_clear_error (&error);
-          if (authorize_session (request, parent_window, session->use_case, &error))
-            reply = create_daemon_session (request, args, &error);
-        }
-    }
+  if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, &error))
+    reply = create_daemon_session (request, args, &error);
   if (reply)
     {
+      session->parent_window = g_strdup (parent_window);
       session->daemon_id = g_strdup (json_object_get_string_member_with_default (reply, "session_id", NULL));
       JsonNode *scoped = json_object_get_member (reply, "request_scoped_cancellation");
       if (!session->daemon_id)
@@ -1157,17 +1253,7 @@ model_session_open (ModelSession *session, ModelRequest *request,
       return FALSE;
     }
   if (error)
-    {
-      g_autofree char *name = g_dbus_error_get_remote_error (error);
-      if (g_strcmp0 (name, "aileron.Inference.PermissionDenied") == 0)
-        {
-          g_autofree char *message = g_strdup_printf ("%s: permission denied for %s / %s",
-                                                       name, app, session->use_case);
-          g_clear_error (&error);
-          error = g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.AccessDenied", message);
-        }
-      model_request_emit_error (request, error);
-    }
+    model_request_emit_error (request, error);
   return error == NULL;
 }
 
@@ -1198,18 +1284,50 @@ model_request_set_media_paths (ModelRequest *request, JsonObject *args, GPtrArra
   json_object_set_array_member (args, "media_paths", paths);
 }
 
+static gboolean
+claim_media_slot (unsigned *pool, GError **error)
+{
+  if (*pool >= 16)
+    {
+      g_dbus_error_set_dbus_error (error, "aileron.Inference.ModelUnavailable",
+                                   "Too many outstanding media requests", NULL);
+      return FALSE;
+    }
+  (*pool)++;
+  return TRUE;
+}
+
+static gboolean
+enable_image_input (ModelRequest *request, ModelSession *session, JsonObject *generation, GError **error)
+{
+  g_autoptr(JsonObject) args = NULL;
+  g_autoptr(JsonObject) reply = NULL;
+  g_autoptr(DexFuture) deadline = NULL;
+
+  args = json_object_new ();
+  json_object_set_string_member (args, "session_id", session->daemon_id);
+  json_object_set_int_member (args, "media_count", json_array_get_length (json_object_get_array_member (generation, "media_paths")));
+  json_object_set_string_member (args, "input_json", json_object_get_string_member (generation,
+    json_object_has_member (generation, "input_json") ? "input_json" : "prompt"));
+  deadline = dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
+                               dex_timeout_new_seconds (30), NULL);
+  reply = model_varlink_unary ("aileron.Inference.EnableImageInput", args, deadline, error);
+  return reply != NULL;
+}
+
 void
 model_request_run (ModelRequest *request, ModelSession *session, const char *method, JsonObject *args)
 {
   static DexLimiter *background;
-  static unsigned active_prewarm, media_calls;
+  static unsigned active_prewarm, media_calls, pending_image_calls;
   DexLimiter *workers = data_workers ();
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) results = NULL;
   gboolean synth = g_str_equal (method, "StreamSynthesize");
   gboolean measuring = g_str_equal (method, "MeasureRequest");
   gboolean prewarming = g_str_equal (method, "Prewarm");
-  gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE, media_claimed = FALSE;
+  gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE;
+  unsigned *media_slot = NULL;
   DexFuture *closed = DEX_FUTURE (request->closed);
   JsonNode *options = json_object_get_member (args, "options");
 
@@ -1218,14 +1336,12 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
    * Bound those socket/descriptor lifetimes independently of inference. */
   if (request->has_media)
     {
-      if (media_calls >= 16)
-        {
-          g_dbus_error_set_dbus_error (&error, "aileron.Inference.ModelUnavailable",
-                                       "Too many outstanding media requests", NULL);
-          goto out;
-        }
-      media_calls++;
-      media_claimed = TRUE;
+      unsigned *pool = &media_calls;
+      if (json_object_has_member (args, "media_paths") && !session->image_input_enabled)
+        pool = &pending_image_calls;
+      if (!claim_media_slot (pool, &error))
+        goto out;
+      media_slot = pool;
     }
   if (synth)
     {
@@ -1252,6 +1368,32 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (session->inference_slot), NULL), &error))
     goto out;
   request->session_slot = session->inference_slot;
+  if (request->has_media && json_object_has_member (args, "media_paths"))
+    {
+      gboolean enabled;
+      if (!xdp_context_is_experimental_portal_enabled (request->context, "Vision1"))
+        {
+          g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_NOT_ALLOWED,
+                               "Vision1 is disabled");
+          goto out;
+        }
+      if (!xdp_entitlements_check (xdp_app_info_get_entitlements (request->app_info),
+                                   &error, XDP_ENTITLEMENT_VISION, 0))
+        goto out;
+      enabled = enable_image_input (request, session, args, &error);
+      if (!enabled && !request->closed_seen && should_retry_after_permission_prompt (request, session->parent_window, session->use_case, &error))
+        enabled = enable_image_input (request, session, args, &error);
+      if (!enabled)
+        goto out;
+      session->image_input_enabled = TRUE;
+      if (media_slot == &pending_image_calls)
+        {
+          if (!claim_media_slot (&media_calls, &error))
+            goto out;
+          pending_image_calls--;
+          media_slot = &media_calls;
+        }
+    }
   if (options && g_str_equal (json_object_get_string_member_with_default (
              json_node_get_object (options), "execution_mode", ""), "background"))
     {
@@ -1309,8 +1451,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
 
 out:
   release_worker_slots (request);
-  if (media_claimed)
-    media_calls--;
+  if (media_slot)
+    (*media_slot)--;
   if (prewarm_claimed)
     active_prewarm--;
   if (synthesis_claimed)

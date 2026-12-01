@@ -119,7 +119,9 @@ decode_reply (GString       *frame,
       parameters = json_object_get_member (object, "parameters");
       if (parameters && JSON_NODE_HOLDS_OBJECT (parameters))
         reason = json_object_get_string_member_with_default (
-          json_node_get_object (parameters), "reason", NULL);
+          json_node_get_object (parameters),
+          g_str_equal (error_name, "aileron.Inference.PermissionPromptRequired") ? "capability" : "reason",
+          NULL);
       g_dbus_error_set_dbus_error (error, error_name, reason ? reason : error_name, NULL);
       return FALSE;
     }

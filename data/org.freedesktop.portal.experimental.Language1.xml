@@ -241,7 +241,9 @@
         A role-message array contains objects with ``role``
         (``system``, ``user``, ``assistant``, or ``tool``) and a non-empty
         ``content`` array. Content parts support ``input_text``,
-        ``output_text``, ``input_image``, and ``input_audio``; media parts
+        ``output_text`` and ``input_image``. Image input requires additional
+        consent to generate text from images, including for guided requests
+        and measurement. Image parts
         reference @media_fds by ``fd_index`` and include ``mime_type``. The
         method returns a Request handle immediately. Output chunks are emitted
         as TokenReceived signals; completion, cancellation, and failures are reported through the
