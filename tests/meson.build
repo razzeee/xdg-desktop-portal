@@ -104,6 +104,7 @@ tests = {
   'inputcapture': {},
   'location': {'enabled': have_geoclue},
   'memorymonitor': {},
+  'model_portals': {'is_parallel': false},
   'notification': {'timeout': 225},
   'openuri': {},
   'permission_store': {},
@@ -169,6 +170,7 @@ foreach testname, params : tests
     ],
     env: pytest_env,
     suite: ['integration'],
+    is_parallel: params.get('is_parallel', true),
     timeout: params.get('timeout', 200),
   )
 endforeach
@@ -179,6 +181,7 @@ if enable_installed_tests
     '__init__.py',
     'conftest.py',
     'xdp_utils.py',
+    'model_daemon.py',
     'xdp_doc_utils.py',
     'asan.suppression',
     'valgrind.suppression',
