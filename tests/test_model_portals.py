@@ -201,7 +201,7 @@ def _assert_loading(events, request, session):
 
 
 @contextmanager
-def _close_when(closable, ready):
+def _close_when(closable, ready, *, wait_for_impl=False):
     closed = False
 
     def close_when_ready():
@@ -210,7 +210,7 @@ def _close_when(closable, ready):
             return GLib.SOURCE_CONTINUE
 
         closed = True
-        closable.close(wait_for_impl=False)
+        closable.close(wait_for_impl=wait_for_impl)
         return GLib.SOURCE_REMOVE
 
     source_id = GLib.timeout_add(1, close_when_ready)
@@ -875,50 +875,72 @@ class TestModelPortals:
             assert calls[0]["parameters"]["use_case"] == use_case
 
     @pytest.mark.parametrize(
-        "choice,expected",
-        [("Allow", 0), ("Deny", 2), ("dismissed", 1), ("unavailable", 2)],
+        "required_templates,decision,expected",
+        [
+            (
+                {
+                    "access": {
+                        "results": {
+                            "choices": dbus.Array([("allow", "true")], signature="(ss)")
+                        }
+                    }
+                },
+                True,
+                0,
+            ),
+            ({"access": {"results": {"allow": "false"}}}, False, 2),
+            ({"access": {"response": 1}}, None, 1),
+            ({"access": {"response": 2}}, None, 1),
+            ({"access": {}}, None, 2),
+            ({}, None, 2),
+        ],
     )
     def test_prompt_decision(
-        self, daemon, portals, dbus_con, xdp_bin_path, choice, expected
+        self,
+        daemon,
+        portals,
+        dbus_con,
+        xdp_app_info,
+        required_templates,
+        decision,
+        expected,
     ):
-        if choice != "unavailable":
-            dialog = xdp_bin_path / "zenity"
-            dialog.write_text(
-                "#!/bin/sh\n"
-                + ("exit 1\n" if choice == "dismissed" else f"echo {choice}\n")
-            )
-            dialog.chmod(0o755)
         daemon.prompt = True
         response = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, LANGUAGE)).call(
             "CreateSession",
-            parent_window="",
+            parent_window="wayland:test-parent",
             use_case="language.analyze",
             instructions="",
             options={},
         )
         assert response is not None
         assert response.response == expected
-        if choice == "Deny":
+        if required_templates:
+            ((_, args),) = xdp.get_mock_iface(dbus_con).GetMethodCalls("AccessDialog")
+            assert args[1:3] == [xdp_app_info.app_id, "wayland:test-parent"]
+            assert "Analyze text" in args[4]
+            assert args[6]["choices"] == [("allow", "Allow access", [], "false")]
+        if decision is False:
             assert response.results["error_name"] == ACCESS_DENIED
         writes = daemon.calls["SetAppPermission"]
-        if choice in ("Allow", "Deny"):
+        if decision is not None:
             assert [write["capability"] for write in writes] == ["language.generate"]
-            assert [write["allowed"] for write in writes] == [choice == "Allow"]
+            assert [write["allowed"] for write in writes] == [decision]
         else:
             assert not writes
-        assert len(daemon.calls["CreateSession"]) == (2 if choice == "Allow" else 1)
+        assert len(daemon.calls["CreateSession"]) == (2 if decision else 1)
 
+    @pytest.mark.parametrize(
+        "required_templates", [{"access": {"results": {"allow": "false"}}}]
+    )
     def test_language_image_denial_precedes_media_dispatch(
-        self, daemon, portals, dbus_con, xdp_bin_path
+        self, daemon, portals, dbus_con, xdp_app_info
     ):
         daemon.prompt = True
-        dialog = xdp_bin_path / "zenity"
-        dialog.write_text("#!/bin/sh\necho Allow\n")
-        dialog.chmod(0o755)
+        daemon.permissions[(xdp_app_info.app_id, "language.generate")] = True
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.summarize"
         )
-        dialog.write_text("#!/bin/sh\necho Deny\n")
         fd = _new_memfd("image", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
@@ -947,7 +969,6 @@ class TestModelPortals:
         assert [
             (p["capability"], p["allowed"]) for p in daemon.calls["SetAppPermission"]
         ] == [
-            ("language.generate", True),
             ("vision.image_to_text", False),
         ]
 
@@ -1092,25 +1113,27 @@ class TestModelPortals:
             os.close(fd)
         _close_session(session)
 
-    def test_closed_prompt_owner_leaves_waiter_usable(
-        self, daemon, portals, dbus_con, xdp_bin_path, tmp_path
-    ):
+    @pytest.mark.parametrize(
+        "required_templates",
+        [{"access": {"close-first": True, "results": {"allow": "true"}}}],
+    )
+    def test_closed_prompt_owner_leaves_waiter_usable(self, daemon, portals, dbus_con):
         daemon.prompt = True
-        marker = tmp_path / "prompt-open"
-        dialog = xdp_bin_path / "zenity"
-        dialog.write_text(
-            f'#!/bin/sh\nif [ ! -e "{marker}" ]; then : > "{marker}"; exec /bin/sleep 30; fi\necho Allow\n'
-        )
-        dialog.chmod(0o755)
+        mock = xdp.get_mock_iface(dbus_con)
         interface = xdp.get_portal_iface(dbus_con, LANGUAGE)
         owner = xdp.Request(dbus_con, interface)
         interface.CreateSession(
             "", "language.summarize", "", {"handle_token": owner.handle_token}
         )
-        xdp.wait_for(lambda: marker.exists() or owner.response is not None)
-        assert marker.exists()
-        with _close_when(owner, lambda: len(daemon.calls["CreateSession"]) == 2):
+        xdp.wait_for(
+            lambda: mock.GetMethodCalls("AccessDialog") or owner.response is not None
+        )
+        assert mock.GetMethodCalls("AccessDialog")
+        with _close_when(
+            owner, lambda: len(daemon.calls["CreateSession"]) == 2, wait_for_impl=True
+        ):
             _, waiter, _, _ = _create_session(dbus_con, LANGUAGE, "language.translate")
+        xdp.wait_for(lambda: owner.closed)
         assert len(daemon.calls["SetAppPermission"]) == 1
         assert daemon.calls["SetAppPermission"][0]["allowed"]
         _close_session(waiter)
