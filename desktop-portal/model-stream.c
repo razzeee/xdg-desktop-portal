@@ -60,8 +60,7 @@ invalid (GError **error, const char *reason)
   return FALSE;
 }
 
-/* JSON-GLib's GVariant decoder coerces strings to numbers and booleans.
- * Check the wire types before handing it a validated reply. */
+/* JSON-GLib's GVariant decoder coerces strings to numbers and booleans. */
 static gboolean
 matches_type (JsonNode *node, const GVariantType *type)
 {
@@ -108,8 +107,7 @@ decode_value (JsonNode *node, const char *signature, GError **error)
   return value ? g_variant_ref_sink (value) : NULL;
 }
 
-/* JSON-GLib represents tuples as arrays. Reorder record fields by name
- * before converting; JSON object iteration order is not part of the IDL. */
+/* JSON-GLib represents tuples as arrays. JSON object iteration order is not part of the IDL. */
 static JsonNode *
 record_tuple (JsonNode *record, const char *const *keys)
 {
@@ -480,7 +478,6 @@ forward_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
   Stream *stream = data;
   if (!on_reply (reply, final, stream, error))
     return FALSE;
-  /* Don't let a fast producer fill the D-Bus output queue. */
   return model_request_flush (stream->request, error);
 }
 

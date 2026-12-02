@@ -1148,15 +1148,15 @@ prompt_permission (ModelRequest *request, const char *parent, const char *capabi
 }
 
 /* The private session ID is needed to retire a session created after the
- * caller disconnects. Bound the read separately from permission dialog time. */
+ * caller disconnects. */
 static JsonObject *
-create_daemon_session (ModelRequest *request, JsonObject *args, GError **error)
+create_daemon_session (DexFuture *cancel_before_admission, JsonObject *args, GError **error)
 {
   static DexLimiter *creating;
   g_autoptr(DexFuture) deadline = dex_timeout_new_seconds (30);
   if (!creating)
     creating = dex_limiter_new (8);
-  if (!dex_await (dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
+  if (!dex_await (dex_future_first (dex_ref (cancel_before_admission),
                                     dex_ref (deadline), dex_limiter_acquire (creating), NULL), error))
     return NULL;
   JsonObject *reply = model_varlink_unary ("aileron.Inference.CreateSession", args, deadline, error);
@@ -1263,9 +1263,9 @@ model_session_open (ModelSession *session, ModelRequest *request,
   json_object_set_string_member (args, "app_id", app);
   json_object_set_string_member (args, "use_case", session->use_case);
   json_object_set_string_member (args, "instructions", instructions);
-  reply = create_daemon_session (request, args, &error);
+  reply = create_daemon_session (DEX_FUTURE (request->closed), args, &error);
   if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, &error))
-    reply = create_daemon_session (request, args, &error);
+    reply = create_daemon_session (DEX_FUTURE (request->closed), args, &error);
   if (reply)
     {
       session->parent_window = g_strdup (parent_window);
@@ -1472,20 +1472,39 @@ move_media_slot (unsigned **slot, unsigned *pool, GError **error)
   return TRUE;
 }
 
+typedef enum {
+  MODEL_CALL_NUMBERED,
+  MODEL_CALL_MEASURE,
+  MODEL_CALL_PREWARM,
+} ModelCallKind;
+
+static ModelCallKind
+model_call_kind (const char *method)
+{
+  /* MeasureRequest and Prewarm have no request number. */
+  if (g_str_equal (method, "MeasureRequest"))
+    return MODEL_CALL_MEASURE;
+  if (g_str_equal (method, "Prewarm"))
+    return MODEL_CALL_PREWARM;
+  return MODEL_CALL_NUMBERED;
+}
+
 static void
 call_model_for_session (ModelRequest *request, ModelSession *session, const char *method,
-                        JsonObject *args, gboolean prewarming, gboolean measuring,
+                        JsonObject *args, ModelCallKind kind,
                         GVariant **results, GError **error)
 {
-  /* MeasureRequest is unnumbered. Drain its reply with the session slot held
-   * so a session-wide cancellation cannot affect a subsequent request. */
-  request->awaiting_unary_reply = prewarming || measuring;
-  if (!prewarming)
+  gboolean hold_session_slot_until_reply = kind != MODEL_CALL_NUMBERED;
+  /* The first inference reply acknowledges consumption of published media. */
+  gboolean retain_media_until_reply = request->has_media;
+
+  request->awaiting_unary_reply = hold_session_slot_until_reply;
+  if (kind != MODEL_CALL_PREWARM)
     request->active_session = session;
   model_request_emit_signal (request, "ModelLoading",
     g_variant_new ("(oos)", model_request_get_handle (request), request->session_handle, "preparing model"));
   model_stream_call (request, method, args, g_str_has_prefix (method, "Stream"),
-                     request->has_media || request->awaiting_unary_reply,
+                     retain_media_until_reply || hold_session_slot_until_reply,
                      DEX_FUTURE (request->closed), results, error);
   request->awaiting_unary_reply = FALSE;
   request->active_session = NULL;
@@ -1500,8 +1519,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) results = NULL;
   gboolean synth = g_str_equal (method, "StreamSynthesize");
-  gboolean measuring = g_str_equal (method, "MeasureRequest");
-  gboolean prewarming = g_str_equal (method, "Prewarm");
+  ModelCallKind kind = model_call_kind (method);
   gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE;
   unsigned *media_slot = NULL;
   unsigned prompt_media = 0;
@@ -1532,7 +1550,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         }
       session->synthesizing = synthesis_claimed = TRUE;
     }
-  if (prewarming)
+  if (kind == MODEL_CALL_PREWARM)
     {
       if (active_prewarm >= 4)
         {
@@ -1543,7 +1561,6 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       active_prewarm++;
       prewarm_claimed = TRUE;
     }
-  /* Dispatch numbered requests in session order before taking a global worker. */
   if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (session->inference_slot), NULL), &error))
     goto out;
   request->session_slot = session->inference_slot;
@@ -1588,7 +1605,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   if (request->closed_seen)
     goto out;
   json_object_set_string_member (args, "session_id", session->daemon_id);
-  if (!prewarming && !measuring)
+  if (kind == MODEL_CALL_NUMBERED)
     {
       if (session->last_request_number == G_MAXINT64)
         {
@@ -1597,7 +1614,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         }
       json_object_set_int_member (args, "request_number", ++session->last_request_number);
     }
-  call_model_for_session (request, session, method, args, prewarming, measuring, &results, &error);
+  call_model_for_session (request, session, method, args, kind, &results, &error);
 
 out:
   release_worker_slots (request);
