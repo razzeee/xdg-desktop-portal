@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
-"""A request-scoped Varlink peer for the public model portal tests."""
 
 import base64
 import fcntl
@@ -17,7 +16,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
         super().__init__(address, Handler)
         self.calls = defaultdict(list)
         self.media = []
-        self.stall = None
+        self.method_to_stall_on_arrival = None
         self.release = threading.Event()
         self.failure = None
         self.prompt = False
@@ -201,7 +200,7 @@ class Handler(socketserver.BaseRequestHandler):
         assert bool(call.get("more")) == method.startswith("Stream")
         params = call["parameters"]
         server.calls[method].append(params)
-        if server.stall == method:
+        if server.method_to_stall_on_arrival == method:
             server.release.wait()
         paths = list(params.get("media_paths", []))
         paths.extend(

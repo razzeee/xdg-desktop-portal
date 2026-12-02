@@ -27,7 +27,7 @@ typedef struct _XdpRequestDex
   XdpContext *context; /* (unowned) (not nullable) */
   XdpAppInfo *app_info; /* (owned) (not nullable) */
   XdpDbusImplRequest *impl_request; /* (owned) (nullable) */
-  GDBusConnection *connection; /* (owned) (not nullable) */
+  GDBusConnection *connection;
   XdpObjectPathClaim *claim; /* (owned) (not nullable) */
   DexPromise *close_promise; /* (owned) (not nullable) */
   DexPromise *cancel_promise; /* (owned) (not nullable) */

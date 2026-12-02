@@ -671,9 +671,6 @@ class Request(Closable):
         return dbus.String(self._handle_token, variant_level=1)
 
     def schedule_close(self, timeout_ms=300):
-        """
-        Schedule an automatic Close() after the Request has been exported.
-        """
         assert 0 < timeout_ms < DBUS_TIMEOUT
         assert not self.used or self._call_active
         if self._request_exported:

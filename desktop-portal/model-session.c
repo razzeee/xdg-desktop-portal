@@ -51,7 +51,7 @@ struct _ModelRequest
   XdpSessionDex *session;
   char *session_handle;
   DexPromise *closed;
-  ModelSession *active_session; /* borrowed while the method fiber is running */
+  ModelSession *active_session;
   gulong request_closed_handler;
   gulong session_closed_handler;
   DexLimiter *session_slot;
@@ -91,8 +91,6 @@ control_call_free (ControlCall *call)
   g_free (call);
 }
 
-/* The public adapter reported transport and private protocol failures as
- * org.freedesktop.DBus.Error.Failed, retaining the diagnostic in the text. */
 static GError *
 public_model_error (const GError *error)
 {
@@ -644,7 +642,6 @@ model_generation_options_from_vardict (GVariant  *options,
       g_variant_dict_remove (&values, "source_language_hint");
       g_variant_dict_remove (&values, "target_language_hint");
     }
-  /* Retain legacy defaults unless callers explicitly select reasoning policy. */
   if (thinking == NULL && effort == NULL && !g_variant_dict_contains (&values, "temperature"))
     g_variant_dict_insert (&values, "temperature", "d", 0.7);
 
@@ -1040,7 +1037,6 @@ model_request_emit_session_response (ModelRequest  *request,
   return TRUE;
 }
 
-/* Use an explicit choice: dismissing a dialog must not record a denial. */
 static gboolean
 prompt_permission (ModelRequest *request, const char *parent, const char *capability, const char *use_case,
                    gboolean *allowed, GError **error)
@@ -1465,6 +1461,36 @@ authorize_prompt_media (ModelRequest *request, ModelSession *session, JsonObject
   return TRUE;
 }
 
+static gboolean
+move_media_slot (unsigned **slot, unsigned *pool, GError **error)
+{
+  if (!claim_media_slot (pool, error))
+    return FALSE;
+  if (*slot)
+    (**slot)--;
+  *slot = pool;
+  return TRUE;
+}
+
+static void
+call_model_for_session (ModelRequest *request, ModelSession *session, const char *method,
+                        JsonObject *args, gboolean prewarming, gboolean measuring,
+                        GVariant **results, GError **error)
+{
+  /* MeasureRequest is unnumbered. Drain its reply with the session slot held
+   * so a session-wide cancellation cannot affect a subsequent request. */
+  request->awaiting_unary_reply = prewarming || measuring;
+  if (!prewarming)
+    request->active_session = session;
+  model_request_emit_signal (request, "ModelLoading",
+    g_variant_new ("(oos)", model_request_get_handle (request), request->session_handle, "preparing model"));
+  model_stream_call (request, method, args, g_str_has_prefix (method, "Stream"),
+                     request->has_media || request->awaiting_unary_reply,
+                     DEX_FUTURE (request->closed), results, error);
+  request->awaiting_unary_reply = FALSE;
+  request->active_session = NULL;
+}
+
 void
 model_request_run (ModelRequest *request, ModelSession *session, const char *method, JsonObject *args)
 {
@@ -1482,9 +1508,6 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   DexFuture *closed = DEX_FUTURE (request->closed);
   JsonNode *options = json_object_get_member (args, "options");
 
-  /* Cancelled media calls release their inference slots immediately, but
-   * keep their published descriptors until the peer replies or disconnects.
-   * Bound those socket/descriptor lifetimes independently of inference. */
   if (request->has_media)
     {
       unsigned *pool = &media_calls;
@@ -1496,9 +1519,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
           if (prompt_media & ~session->enabled_prompt_media)
             pool = &pending_media_calls;
         }
-      if (!claim_media_slot (pool, &error))
+      if (!move_media_slot (&media_slot, pool, &error))
         goto out;
-      media_slot = pool;
     }
   if (synth)
     {
@@ -1530,13 +1552,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       if (!authorize_prompt_media (request, session, args, prompt_media, &error))
         goto out;
       session->enabled_prompt_media |= prompt_media;
-      if (media_slot == &pending_media_calls)
-        {
-          if (!claim_media_slot (&media_calls, &error))
-            goto out;
-          pending_media_calls--;
-          media_slot = &media_calls;
-        }
+      if (media_slot == &pending_media_calls && !move_media_slot (&media_slot, &media_calls, &error))
+        goto out;
     }
   if (options && g_str_equal (json_object_get_string_member_with_default (
              json_node_get_object (options), "execution_mode", ""), "background"))
@@ -1571,7 +1588,6 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   if (request->closed_seen)
     goto out;
   json_object_set_string_member (args, "session_id", session->daemon_id);
-  gboolean streaming = g_str_has_prefix (method, "Stream");
   if (!prewarming && !measuring)
     {
       if (session->last_request_number == G_MAXINT64)
@@ -1581,17 +1597,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         }
       json_object_set_int_member (args, "request_number", ++session->last_request_number);
     }
-  /* MeasureRequest is unnumbered. Drain its reply with the session slot held
-   * so a session-wide cancellation cannot affect a subsequent request. */
-  request->awaiting_unary_reply = prewarming || measuring;
-  if (!prewarming)
-    request->active_session = session;
-  model_request_emit_signal (request, "ModelLoading",
-    g_variant_new ("(oos)", model_request_get_handle (request), request->session_handle, "preparing model"));
-  model_stream_call (request, method, args, streaming, request->has_media || request->awaiting_unary_reply,
-                     closed, &results, &error);
-  request->awaiting_unary_reply = FALSE;
-  request->active_session = NULL;
+  call_model_for_session (request, session, method, args, prewarming, measuring, &results, &error);
 
 out:
   release_worker_slots (request);

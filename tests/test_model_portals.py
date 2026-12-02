@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
-#
-# This file is formatted with Python Black
 
 import fcntl
 import json
@@ -426,7 +424,7 @@ class TestModelPortals:
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
         language, other, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
-        daemon.stall = "StreamTranscribe"
+        daemon.method_to_stall_on_arrival = "StreamTranscribe"
         contents = b"first request's immutable media"
         fd = _new_memfd("slow-reader", contents)
         request = xdp.Request(dbus_con, speech)
@@ -466,7 +464,7 @@ class TestModelPortals:
             for _ in range(16)
         ]
         language, other, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
-        daemon.stall = "StreamTranscribe"
+        daemon.method_to_stall_on_arrival = "StreamTranscribe"
         fd = _new_memfd("saturated", b"audio")
         try:
             handles = [
@@ -492,7 +490,7 @@ class TestModelPortals:
         speech, session, _, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
-        daemon.stall = "StreamTranscribe"
+        daemon.method_to_stall_on_arrival = "StreamTranscribe"
         fd = _new_memfd("queued", bytes(4))
         try:
             for _ in range(16):
@@ -525,7 +523,7 @@ class TestModelPortals:
         self, daemon, portals, dbus_con
     ):
         language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
-        daemon.stall = "Prewarm"
+        daemon.method_to_stall_on_arrival = "Prewarm"
         request = xdp.Request(dbus_con, language)
         with _close_when(request, lambda: bool(daemon.calls["Prewarm"])):
             assert (
@@ -549,7 +547,7 @@ class TestModelPortals:
         self, daemon, portals, dbus_con, second, cancel_fails
     ):
         language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
-        daemon.stall = "StreamEmbed"
+        daemon.method_to_stall_on_arrival = "StreamEmbed"
         first = language.StreamEmbed(session.handle, "first", {})
         xdp.wait_for(lambda: len(daemon.calls["StreamEmbed"]) == 1)
         request = xdp.Request(dbus_con, language)
@@ -564,7 +562,7 @@ class TestModelPortals:
         assert handle == request.handle
         assert len(daemon.calls["StreamEmbed"]) == 1
         assert not daemon.calls["Prewarm"]
-        daemon.stall = None
+        daemon.method_to_stall_on_arrival = None
         if cancel_fails:
             daemon.failure = {"error": "org.varlink.service.MethodNotImplemented"}
         first_request.Close()
@@ -615,7 +613,7 @@ class TestModelPortals:
             _create_session(dbus_con, LANGUAGE, "language.embed")[1] for _ in range(4)
         ]
         language = xdp.get_portal_iface(dbus_con, LANGUAGE)
-        daemon.stall = "Prewarm"
+        daemon.method_to_stall_on_arrival = "Prewarm"
         for session in sessions:
             language.Prewarm(session.handle, {})
         xdp.wait_for(lambda: len(daemon.calls["Prewarm"]) == 4)
@@ -634,7 +632,7 @@ class TestModelPortals:
             for _ in range(16)
         ]
         _, other, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
-        daemon.stall = "StreamResponse"
+        daemon.method_to_stall_on_arrival = "StreamResponse"
         for session in sessions:
             language.StreamResponse(
                 session.handle,
@@ -721,7 +719,7 @@ class TestModelPortals:
         speech, session, _, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
         )
-        daemon.stall = "StreamSynthesize"
+        daemon.method_to_stall_on_arrival = "StreamSynthesize"
         speech.StreamSynthesize(session.handle, "first", {})
         xdp.wait_for(lambda: bool(daemon.calls["StreamSynthesize"]))
         response = xdp.Request(dbus_con, speech).call(
@@ -736,9 +734,9 @@ class TestModelPortals:
         language, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
         )
-        daemon.stall = "GetReasoningCapabilities"
+        daemon.method_to_stall_on_arrival = "GetReasoningCapabilities"
         request = xdp.Request(dbus_con, language)
-        with _close_when(request, lambda: bool(daemon.calls[daemon.stall])):
+        with _close_when(request, lambda: bool(daemon.calls[daemon.method_to_stall_on_arrival])):
             assert (
                 request.call(
                     "GetReasoningCapabilities",
@@ -753,8 +751,7 @@ class TestModelPortals:
                 == [{"session_id": "private-id", "request_number": 1}]
             )
         )
-        # The old unary reply remains stalled while the next call completes.
-        daemon.stall = None
+        daemon.method_to_stall_on_arrival = None
         response = xdp.Request(dbus_con, language).call(
             "Prewarm", session_handle=session.handle, options={}
         )
@@ -1219,7 +1216,7 @@ class TestModelPortals:
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
         )
-        daemon.stall = "MeasureRequest"
+        daemon.method_to_stall_on_arrival = "MeasureRequest"
         media = b"measurement media"
         fd = _new_memfd("cancelled-measurement-media", media)
         request = xdp.Request(dbus_con, interface)
@@ -2201,7 +2198,7 @@ class TestModelPortals:
         assert not daemon.calls["EndSession"]
 
     def test_cancel_during_session_creation(self, daemon, portals, dbus_con):
-        daemon.stall = "CreateSession"
+        daemon.method_to_stall_on_arrival = "CreateSession"
         request = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, LANGUAGE))
         with _close_when(request, lambda: bool(daemon.calls["CreateSession"])):
             response = request.call(
@@ -2217,7 +2214,7 @@ class TestModelPortals:
         assert daemon.calls["EndSession"] == [{"session_id": "private-id"}]
 
     def test_disconnect_during_session_creation(self, daemon, portals):
-        daemon.stall = "CreateSession"
+        daemon.method_to_stall_on_arrival = "CreateSession"
         owner = _new_bus()
         owner.set_exit_on_disconnect(False)
         interface = xdp.get_portal_iface(owner, LANGUAGE)
@@ -2234,7 +2231,7 @@ class TestModelPortals:
         interface, session, _, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
-        daemon.stall = "StreamTranscribeClips"
+        daemon.method_to_stall_on_arrival = "StreamTranscribeClips"
         fd = _new_memfd("pending", bytes(4))
         try:
             with _close_when(
@@ -2261,7 +2258,7 @@ class TestModelPortals:
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
         )
-        daemon.stall = "StreamResponse"
+        daemon.method_to_stall_on_arrival = "StreamResponse"
         request = xdp.Request(dbus_con, interface)
         with _close_when(
             session if close_session else request,

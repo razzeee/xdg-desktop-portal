@@ -11,7 +11,6 @@ typedef gboolean (*ModelReplyFunc) (JsonObject *parameters,
                                     gpointer    data,
                                     GError    **error);
 
-/* Called in a frontend fiber. Each call owns a separate connection. */
 gboolean model_varlink_call (const char     *method,
                              JsonObject     *parameters,
                              gboolean        stream,
