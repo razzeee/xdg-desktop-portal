@@ -736,7 +736,9 @@ class TestModelPortals:
         )
         daemon.method_to_stall_on_arrival = "GetReasoningCapabilities"
         request = xdp.Request(dbus_con, language)
-        with _close_when(request, lambda: bool(daemon.calls[daemon.method_to_stall_on_arrival])):
+        with _close_when(
+            request, lambda: bool(daemon.calls[daemon.method_to_stall_on_arrival])
+        ):
             assert (
                 request.call(
                     "GetReasoningCapabilities",
