@@ -337,8 +337,6 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
   const char *key, *signature, *signal;
   const char *const *keys;
   g_autoptr(GVariant) payload = NULL;
-  if (g_str_equal (s->method, "Prewarm"))
-    return TRUE;
   if (g_str_equal (s->method, "StreamClassify"))
     {
       const char *answers;
@@ -476,6 +474,8 @@ static gboolean
 forward_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
 {
   Stream *stream = data;
+  if (g_str_equal (stream->method, "Prewarm"))
+    return TRUE;
   if (!on_reply (reply, final, stream, error))
     return FALSE;
   return model_request_flush (stream->request, error);
