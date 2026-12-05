@@ -1177,10 +1177,8 @@ prompt_permission (ModelRequest *request, const char *parent, const char *capabi
   return TRUE;
 }
 
-/* The private session ID is needed to retire a session created after the
- * caller disconnects. */
-static JsonObject *
-create_daemon_session (DexFuture *cancel_before_admission, JsonObject *args, GError **error)
+static gboolean
+create_daemon_session (ModelSession *session, DexFuture *cancel_before_admission, JsonObject *args, GError **error)
 {
   static DexLimiter *creating;
   g_autoptr(DexFuture) deadline = dex_timeout_new_seconds (30);
@@ -1188,10 +1186,23 @@ create_daemon_session (DexFuture *cancel_before_admission, JsonObject *args, GEr
     creating = dex_limiter_new (8);
   if (!dex_await (dex_future_first (dex_ref (cancel_before_admission),
                                     dex_ref (deadline), dex_limiter_acquire (creating), NULL), error))
-    return NULL;
-  JsonObject *reply = model_varlink_unary ("aileron.Inference.CreateSession", args, deadline, error);
+    return FALSE;
+  g_autoptr(JsonObject) reply = model_varlink_unary ("aileron.Inference.CreateSession", args, deadline, error);
   dex_limiter_release (creating);
-  return reply;
+  if (!reply)
+    return FALSE;
+
+  session->daemon_id = g_strdup (json_object_get_string_member_with_default (reply, "session_id", NULL));
+  JsonNode *scoped = json_object_get_member (reply, "request_scoped_cancellation");
+  if (!session->daemon_id)
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Missing daemon session ID");
+  else if (!scoped || json_node_get_value_type (scoped) != G_TYPE_BOOLEAN || !json_node_get_boolean (scoped))
+    {
+      end_session (session);
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                           "The model daemon does not support request-scoped cancellation");
+    }
+  return *error == NULL;
 }
 
 typedef enum {
@@ -1287,29 +1298,17 @@ model_session_open (ModelSession *session, ModelRequest *request,
                     const char *parent_window, const char *instructions)
 {
   g_autoptr(JsonObject) args = json_object_new ();
-  g_autoptr(JsonObject) reply = NULL;
+  gboolean created;
   g_autoptr(GError) error = NULL;
   const char *app = xdp_app_info_get_id (request->app_info);
   json_object_set_string_member (args, "app_id", app);
   json_object_set_string_member (args, "use_case", session->use_case);
   json_object_set_string_member (args, "instructions", instructions);
-  reply = create_daemon_session (DEX_FUTURE (request->closed), args, &error);
-  if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, &error))
-    reply = create_daemon_session (DEX_FUTURE (request->closed), args, &error);
-  if (reply)
-    {
-      session->parent_window = g_strdup (parent_window);
-      session->daemon_id = g_strdup (json_object_get_string_member_with_default (reply, "session_id", NULL));
-      JsonNode *scoped = json_object_get_member (reply, "request_scoped_cancellation");
-      if (!session->daemon_id)
-        g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Missing daemon session ID");
-      else if (!scoped || json_node_get_value_type (scoped) != G_TYPE_BOOLEAN || !json_node_get_boolean (scoped))
-        {
-          end_session (session);
-          g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                               "The model daemon does not support request-scoped cancellation");
-        }
-    }
+  created = create_daemon_session (session, DEX_FUTURE (request->closed), args, &error);
+  if (!created && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, &error))
+    created = create_daemon_session (session, DEX_FUTURE (request->closed), args, &error);
+  if (created)
+    session->parent_window = g_strdup (parent_window);
   if (request->closed_seen)
     {
       end_session (session);
