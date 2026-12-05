@@ -56,6 +56,8 @@ static const XdpEntitlementInfo xdp_entitlements[] =
     { .name = INHIBIT_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_INPUT_CAPTURE] =
     { .name = INPUT_CAPTURE_ENTITLEMENT_NAME, .version = 1 },
+  [XDP_ENTITLEMENT_LANGUAGE] =
+    { .name = LANGUAGE_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_LOCATION] =
     { .name = LOCATION_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_MEMORY_MONITOR] =
@@ -84,12 +86,16 @@ static const XdpEntitlementInfo xdp_entitlements[] =
     { .name = SECRET_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_SETTINGS] =
     { .name = SETTINGS_ENTITLEMENT_NAME, .version = 1 },
+  [XDP_ENTITLEMENT_SPOKEN_LANGUAGE] =
+    { .name = SPOKEN_LANGUAGE_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_TRASH] =
     { .name = TRASH_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_USB] =
     { .name = USB_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_USB_DEVICES] =
     { .name = USB_DEVICES_ENTITLEMENT_NAME, .version = 0 },
+  [XDP_ENTITLEMENT_VISION] =
+    { .name = VISION_ENTITLEMENT_NAME, .version = 1 },
   [XDP_ENTITLEMENT_WALLPAPER] =
     { .name = WALLPAPER_ENTITLEMENT_NAME, .version = 1 },
 };
