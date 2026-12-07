@@ -8,9 +8,7 @@ import fcntl
 import json
 import os
 import select
-import signal
 import socket
-import struct
 import threading
 import xml.etree.ElementTree as ET
 import zlib
@@ -1099,19 +1097,22 @@ class TestModelPortals:
             assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
         _close_session(session)
 
-    def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdg_desktop_portal):
+    def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdg_desktop_portal, xdp_bin_path):
         interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
-
-        def chunk(name, data):
-            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
-
-        png = (
-            SCREENSHOT_PNG[:8]
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", 4096, 4096, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(bytes(4096 * (4096 * 3 + 1))))
-            + SCREENSHOT_PNG[-12:]
+        launcher = xdp_bin_path / "bwrap"
+        real_launcher = launcher.resolve(strict=True)
+        launcher.unlink()
+        launcher.write_text(
+            "#!/usr/bin/python3\n"
+            "import os, socket, sys\n"
+            "idle, peer = socket.socketpair()\n"
+            "peer.set_inheritable(True)\n"
+            "idle.set_inheritable(True)\n"
+            "sys.argv[sys.argv.index('--dbus-fd') + 1] = str(idle.fileno())\n"
+            f"os.execv({str(real_launcher)!r}, sys.argv)\n"
         )
-        fd = _new_memfd("screenshot", png)
+        launcher.chmod(0o755)
+        fd = _new_memfd("screenshot", SCREENSHOT_PNG)
         decoder = None
 
         def decoder_started():
@@ -1122,7 +1123,6 @@ class TestModelPortals:
                 try:
                     if (proc / "comm").read_text().startswith("glycin-"):
                         decoder = os.pidfd_open(int(proc.name))
-                        signal.pidfd_send_signal(decoder, signal.SIGSTOP)
                         return True
                     for task in (proc / "task").iterdir():
                         children.extend(map(int, (task / "children").read_text().split()))
@@ -1147,13 +1147,11 @@ class TestModelPortals:
             exited.register(decoder, select.POLLIN)
             assert exited.poll(5000), "Closing the request left the screenshot decoder running"
             assert not daemon.calls["StreamResponse"]
+            launcher.unlink()
+            launcher.symlink_to(real_launcher)
             assert annotate(xdp.Request(dbus_con, interface)).response == 0
         finally:
             if decoder is not None:
-                try:
-                    signal.pidfd_send_signal(decoder, signal.SIGCONT)
-                except ProcessLookupError:
-                    pass
                 os.close(decoder)
             os.close(fd)
             _close_session(session)

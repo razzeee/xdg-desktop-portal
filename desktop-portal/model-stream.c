@@ -227,27 +227,30 @@ annotation_reply (Stream *s, GError **error)
   if (json_array_get_length (boxes) > 32)
     return invalid (error, "Too many annotation regions");
 
-  g_autoptr(GBytes) bytes = NULL;
-  bytes = xdp_sealed_fd_get_bytes (model_request_get_annotation_source (s->request), &cause);
-  if (!bytes)
-    {
-      g_debug ("Could not map screenshot: %s", cause->message);
-      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED, "Could not read screenshot");
-      return false;
-    }
-  size_t size;
-  const uint8_t *png;
-  png = g_bytes_get_data (bytes, &size);
   g_autoptr(GString) svg = NULL;
   svg = g_string_new (NULL);
   g_string_append_printf (svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" "
                           "xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"%u\" height=\"%u\" "
                           "viewBox=\"0 0 1000 1000\" preserveAspectRatio=\"none\">",
                           s->screenshot_width, s->screenshot_height);
-  g_autofree char *encoded = NULL;
-  encoded = g_base64_encode (png, size);
-  g_string_append_printf (svg, "<image width=\"1000\" height=\"1000\" preserveAspectRatio=\"none\" "
-                          "xlink:href=\"data:image/png;base64,%s\"/>", encoded);
+  {
+    g_autoptr(GBytes) bytes = NULL;
+    g_autofree char *encoded = NULL;
+    const uint8_t *png;
+    size_t size;
+
+    bytes = xdp_sealed_fd_get_bytes (model_request_get_annotation_source (s->request), &cause);
+    if (!bytes)
+      {
+        g_debug ("Could not map screenshot: %s", cause->message);
+        g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED, "Could not read screenshot");
+        return false;
+      }
+    png = g_bytes_get_data (bytes, &size);
+    encoded = g_base64_encode (png, size);
+    g_string_append_printf (svg, "<image width=\"1000\" height=\"1000\" preserveAspectRatio=\"none\" "
+                            "xlink:href=\"data:image/png;base64,%s\"/>", encoded);
+  }
   for (size_t i = 0; i < json_array_get_length (boxes); i++)
     {
       JsonNode *node;
