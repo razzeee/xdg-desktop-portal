@@ -11,8 +11,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <unistd.h>
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
@@ -46,10 +44,6 @@ static const XdpValidatorRuleset rulesets[] =
     .max_svg_icon_size = 4096,
     .max_file_size = 1024 * 1024 * 4 /* 4MB */,
   },
-  {
-    .name = "screenshot",
-    .max_file_size = 7 * 1024 * 1024,
-  },
 };
 
 static const XdpValidatorRuleset *ruleset = NULL;
@@ -73,7 +67,7 @@ option_validator_cb (const gchar  *option_name,
     }
 
   g_set_error (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
-               "Invalid ruleset '%s'. Accepted values are: desktop, notification, screenshot",
+               "Invalid ruleset '%s'. Accepted values are: desktop, notification",
                value);
   return FALSE;
 }
@@ -82,7 +76,7 @@ static GOptionEntry entries[] = {
   { "sandbox", 0, 0, G_OPTION_ARG_NONE, &opt_sandbox, "Run in a sandbox", NULL },
   { "path", 0, 0, G_OPTION_ARG_FILENAME, &opt_path, "Read icon data from given file path. Required to be from a trusted source.", "PATH" },
   { "fd", 0, 0, G_OPTION_ARG_INT, &opt_fd, "Read icon data from given file descriptor. Required to be from a trusted source or to be sealed", "FD" },
-  { "ruleset", 0, 0, G_OPTION_ARG_CALLBACK, &option_validator_cb, "The image validator ruleset to apply: desktop, notification, screenshot", "RULESET" },
+  { "ruleset", 0, 0, G_OPTION_ARG_CALLBACK, &option_validator_cb, "The icon validator ruleset to apply. Accepted values: desktop, notification", "RULESET" },
   { NULL }
 };
 
@@ -127,27 +121,7 @@ validate_icon (int input_fd)
       return 1;
     }
 
-  bool screenshot = g_str_equal (ruleset->name, "screenshot");
-  if (screenshot)
-    {
-      uint32_t dimensions[2];
-      uint64_t pixels;
-      size_t len;
-      const uint8_t *png;
-      png = g_bytes_get_data (bytes, &len);
-      if (len < 45 || memcmp (png, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16) != 0 ||
-          memcmp (png + len - 12, "\0\0\0\0IEND\xae\x42\x60\x82", 12) != 0)
-        return 1;
-      memcpy (dimensions, png + 16, sizeof dimensions);
-      pixels = (uint64_t) GUINT32_FROM_BE (dimensions[0]) * GUINT32_FROM_BE (dimensions[1]);
-      if (!pixels || pixels > 32 * 1024 * 1024)
-        return 1;
-      loader = gdk_pixbuf_loader_new_with_type ("png", &error);
-      if (!loader)
-        return 1;
-    }
-  else
-    loader = gdk_pixbuf_loader_new ();
+  loader = gdk_pixbuf_loader_new ();
 
   if (!gdk_pixbuf_loader_write_bytes (loader, bytes, &error))
     {
@@ -186,7 +160,7 @@ validate_icon (int input_fd)
   width = gdk_pixbuf_get_width (pixbuf);
   height = gdk_pixbuf_get_height (pixbuf);
 
-  if (!screenshot && width != height)
+  if (width != height)
     {
       g_printerr ("Expected a square image but got: %dx%d\n", width, height);
       return 1;
@@ -196,7 +170,7 @@ validate_icon (int input_fd)
   max_size = g_str_equal (name, "svg") ? ruleset->max_svg_icon_size : ruleset->max_icon_size;
 
   /* The icon is a square so we only need to check one side */
-  if (!screenshot && width > max_size)
+  if (width > max_size)
     {
       g_printerr ("Image too large (%dx%d). Max. size %dx%d\n", width, height, max_size, max_size);
       return 1;
@@ -209,8 +183,6 @@ validate_icon (int input_fd)
   key_file = g_key_file_new ();
   g_key_file_set_string (key_file, ICON_VALIDATOR_GROUP, "format", name);
   g_key_file_set_integer (key_file, ICON_VALIDATOR_GROUP, "width", width);
-  if (screenshot)
-    g_key_file_set_integer (key_file, ICON_VALIDATOR_GROUP, "height", height);
   key_file_data = g_key_file_to_data (key_file, NULL, NULL);
   g_print ("%s", key_file_data);
 

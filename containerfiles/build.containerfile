@@ -26,6 +26,7 @@ RUN apt install -y --no-install-recommends \
     libfontconfig1-dev \
     libfuse3-dev \
     libgdk-pixbuf-2.0-dev \
+    libglycin-2-dev glycin-loaders \
     librsvg2-2 \
     librsvg2-common \
     libgstreamer-plugins-base1.0-dev \

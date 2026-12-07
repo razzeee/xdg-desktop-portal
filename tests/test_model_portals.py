@@ -1092,7 +1092,9 @@ class TestModelPortals:
             assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
         _close_session(session)
 
-    @pytest.mark.parametrize("case", ["small", "size_limit", "too_large", "box", "truncated_png"])
+    @pytest.mark.parametrize(
+        "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels"]
+    )
     def test_annotated_reply(self, daemon, portals, dbus_con, case):
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
@@ -1100,6 +1102,8 @@ class TestModelPortals:
         png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
         )
+        if case == "corrupt_pixels":
+            png = png.replace(b"IDAT\x78\x9c", b"IDAT\x00\x00")
         if case in ("size_limit", "too_large"):
             size = 7 * 1024 * 1024 + (case == "too_large")
             padding = bytes(size - len(png) - 12)
@@ -1133,7 +1137,7 @@ class TestModelPortals:
                     options={},
                 )
                 assert response is not None
-                if case in ("box", "too_large", "truncated_png"):
+                if case in ("box", "too_large", "truncated_png", "corrupt_pixels"):
                     assert response.response == 2
                     assert not any(signals.values())
                     if case != "box":

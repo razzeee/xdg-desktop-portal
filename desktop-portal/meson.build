@@ -183,6 +183,7 @@ if gudev_dep.found()
 endif
 
 xdg_desktop_portal_deps = common_deps + [
+  glycin_dep,
   geoclue_dep,
   pipewire_dep,
   xdp_utils_deps,

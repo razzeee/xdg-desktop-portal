@@ -727,20 +727,22 @@ icon_type_to_string (XdpIconType icon_type)
     case XDP_ICON_TYPE_NOTIFICATION:
       return "notification";
 
-    case XDP_ICON_TYPE_SCREENSHOT:
-      return "screenshot";
-
     default:
       g_assert_not_reached ();
     }
 }
 
-static GKeyFile *
-validate_image (XdpSealedFd *icon, XdpIconType icon_type)
+gboolean
+xdp_validate_icon (XdpSealedFd  *icon,
+                   XdpIconType   icon_type,
+                   char        **out_format,
+                   char        **out_size)
 {
+  g_autofree char *format = NULL;
   g_autoptr(GError) error = NULL;
   const char *icon_validator = LIBEXECDIR "/xdg-desktop-portal-validate-icon";
   const char *args[7];
+  int size;
   size_t i;
   g_autofree char *output = NULL;
   g_autoptr(GKeyFile) key_file = NULL;
@@ -751,7 +753,7 @@ validate_image (XdpSealedFd *icon, XdpIconType icon_type)
   if (!g_file_test (icon_validator, G_FILE_TEST_EXISTS))
     {
       g_warning ("Icon validation: %s not found, rejecting icon by default.", icon_validator);
-      return NULL;
+      return FALSE;
     }
 
   i = 0;
@@ -771,50 +773,15 @@ validate_image (XdpSealedFd *icon, XdpIconType icon_type)
   if (!output)
     {
       g_warning ("Icon validation: Rejecting icon because validator failed: %s", error->message);
-      return NULL;
+      return FALSE;
     }
 
   key_file = g_key_file_new ();
   if (!g_key_file_load_from_data (key_file, output, -1, G_KEY_FILE_NONE, &error))
     {
       g_warning ("Icon validation: %s", error->message);
-      return NULL;
+      return FALSE;
     }
-  return g_steal_pointer (&key_file);
-}
-
-bool
-xdp_validate_screenshot (XdpSealedFd *source, uint32_t *width, uint32_t *height)
-{
-  g_autoptr(GKeyFile) result = NULL;
-  int w, h;
-
-  result = validate_image (source, XDP_ICON_TYPE_SCREENSHOT);
-  if (!result)
-    return FALSE;
-  w = g_key_file_get_integer (result, ICON_VALIDATOR_GROUP, "width", NULL);
-  h = g_key_file_get_integer (result, ICON_VALIDATOR_GROUP, "height", NULL);
-  if (w <= 0 || h <= 0)
-    return FALSE;
-  *width = w;
-  *height = h;
-  return TRUE;
-}
-
-gboolean
-xdp_validate_icon (XdpSealedFd  *icon,
-                   XdpIconType   icon_type,
-                   char        **out_format,
-                   char        **out_size)
-{
-  g_autoptr(GKeyFile) key_file = NULL;
-  g_autoptr(GError) error = NULL;
-  g_autofree char *format = NULL;
-  int size;
-
-  key_file = validate_image (icon, icon_type);
-  if (!key_file)
-    return FALSE;
   if (!(format = g_key_file_get_string (key_file, ICON_VALIDATOR_GROUP, "format", &error)))
     {
       g_warning ("Icon validation: %s", error->message);

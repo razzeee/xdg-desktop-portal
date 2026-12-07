@@ -3,6 +3,9 @@
  */
 #include "config.h"
 #include <stdbool.h>
+#include <sys/stat.h>
+
+#include <glycin.h>
 
 #include "model-stream.h"
 #include "xdp-utils.h"
@@ -627,10 +630,44 @@ model_report_clip_error (GError **error, unsigned int count)
 static DexFuture *
 validate_screenshot (gpointer source)
 {
+  g_autoptr(GBytes) bytes = NULL;
+  g_autoptr(GlyLoader) loader = NULL;
+  g_autoptr(GlyImage) image = NULL;
+  g_autoptr(GlyFrame) frame = NULL;
+  g_autoptr(GError) error = NULL;
+  struct stat st;
+  const uint8_t *png;
+  size_t size;
   uint32_t width, height;
-  if (!xdp_validate_screenshot (source, &width, &height))
+  if (fstat (xdp_sealed_fd_get_fd (source), &st) < 0 || st.st_size < 45 || st.st_size > 7 * 1024 * 1024)
     return dex_future_new_reject (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
-                                  "Expected a PNG screenshot within the file size and pixel limits");
+                                  "Expected a PNG screenshot no larger than 7 MiB");
+  bytes = xdp_sealed_fd_get_bytes (source, &error);
+  if (!bytes)
+    return dex_future_new_for_error (g_steal_pointer (&error));
+  png = g_bytes_get_data (bytes, &size);
+  if (memcmp (png, "\x89PNG\r\n\x1a\n", 8) != 0 ||
+      memcmp (png + size - 12, "\0\0\0\0IEND\xae\x42\x60\x82", 12) != 0)
+    return dex_future_new_reject (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                  "Expected a complete PNG screenshot");
+
+  loader = gly_loader_new_for_bytes (bytes);
+  gly_loader_set_sandbox_selector (loader, GLY_SANDBOX_SELECTOR_BWRAP);
+  gly_loader_set_apply_transformations (loader, FALSE);
+  image = gly_loader_load (loader, &error);
+  if (!image)
+    return dex_future_new_reject (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                  "Could not read screenshot: %s", error->message);
+  width = gly_image_get_width (image);
+  height = gly_image_get_height (image);
+  if (!g_str_equal (gly_image_get_mime_type (image), "image/png") ||
+      width == 0 || height == 0 || (uint64_t) width * height > 32 * 1024 * 1024)
+    return dex_future_new_reject (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                  "Expected a PNG screenshot within the pixel limit");
+  frame = gly_image_next_frame (image, &error);
+  if (!frame)
+    return dex_future_new_reject (XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                  "Could not decode screenshot: %s", error->message);
   return dex_future_new_take_variant (g_variant_new ("(uu)", width, height));
 }
 
