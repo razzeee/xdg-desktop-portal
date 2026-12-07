@@ -272,11 +272,11 @@
         @session_handle: A language generation session
         @input_json: A generation prompt referencing the PNG screenshot as input_image
         @media_fds: Sealable memfds referenced by fd_index
-        @options: Generation options
+        @options: The same options and defaults as StreamResponse
         @handle: The request handle
 
         Since version 4. Answer a question and highlight relevant regions of
-        the screenshot. Supply one PNG (at most 8 MiB and 33,554,432 pixels).
+        the screenshot. Supply one PNG (at most 7 MiB and 33,554,432 pixels).
         Text and audio parts use the same format and grants as StreamResponse.
         On success ImageReceived carries the annotated screenshot first. The final
         TokenReceived follows with the answer. Wait for Request::Response for completion.
@@ -297,7 +297,7 @@
         @session_handle: A language generation session
         @input_json: A generation prompt in the same format as StreamResponse
         @media_fds: Sealable memfds referenced by the prompt
-        @options: Generation options
+        @options: The same options and defaults as StreamResponse
         @handle: The request handle
 
         Since version 5. Generate text and read the complete answer aloud using

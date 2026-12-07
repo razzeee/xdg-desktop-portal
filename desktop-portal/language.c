@@ -4,11 +4,12 @@
 
 #include "config.h"
 
-#include "language.h"
+#include <stdbool.h>
 
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 
+#include "language.h"
 #include "model-session.h"
 #include "model-stream.h"
 #include "xdp-app-info.h"
@@ -361,7 +362,7 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
   const char *method = g_dbus_method_invocation_get_method_name (invocation);
-  gboolean annotate = g_str_equal (method, "StreamAnnotate");
+  bool annotate = g_str_equal (method, "StreamAnnotate");
   if (!model_session_ensure_use_case (invocation,
                                       session,
                                       method,

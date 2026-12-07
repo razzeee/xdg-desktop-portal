@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
 
@@ -47,7 +48,7 @@ static const XdpValidatorRuleset rulesets[] =
   },
   {
     .name = "screenshot",
-    .max_file_size = 8 * 1024 * 1024,
+    .max_file_size = 7 * 1024 * 1024,
   },
 };
 
@@ -126,7 +127,7 @@ validate_icon (int input_fd)
       return 1;
     }
 
-  gboolean screenshot = g_str_equal (ruleset->name, "screenshot");
+  bool screenshot = g_str_equal (ruleset->name, "screenshot");
   if (screenshot)
     {
       uint32_t dimensions[2];

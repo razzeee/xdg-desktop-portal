@@ -4,14 +4,14 @@
 
 #include "config.h"
 
-#include "model-session.h"
-
+#include <stdbool.h>
 #include <unistd.h>
 
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <glib/gi18n.h>
 
+#include "model-session.h"
 #include "model-stream.h"
 #include "xdp-app-info.h"
 #include "xdp-context.h"
@@ -1564,8 +1564,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   g_autoptr(GVariant) results = NULL;
   g_autoptr(ModelSession) speech = NULL;
   g_autoptr(GString) spoken_text = NULL;
-  gboolean spoken = g_str_equal (method, "StreamSpokenResponse");
-  gboolean generated;
+  bool spoken = g_str_equal (method, "StreamSpokenResponse");
+  bool generated;
   gboolean synth = g_str_equal (method, "StreamSynthesize");
   gboolean measuring = g_str_equal (method, "MeasureRequest");
   gboolean prewarming = g_str_equal (method, "Prewarm");

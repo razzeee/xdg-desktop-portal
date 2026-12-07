@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
  */
 #include "config.h"
+#include <stdbool.h>
 
 #include "model-stream.h"
 #include "xdp-utils.h"
@@ -701,13 +702,14 @@ model_stream_call (ModelRequest *request, const char *method, JsonObject *args, 
                    gboolean retain_until_reply, DexFuture *closed, GString *spoken_text,
                    GVariant **results, GError **error)
 {
-  gboolean annotate = g_str_equal (method, "StreamAnnotate");
-  g_autofree char *name = g_strconcat ("aileron.Inference.", annotate ? "StreamResponse" : method, NULL);
+  bool annotate = g_str_equal (method, "StreamAnnotate");
+  g_autofree char *name = NULL;
   Stream stream = { .request = request, .method = method, .spoken_text = spoken_text,
                     .handle = model_request_get_handle (request),
                     .session = model_request_get_session_handle (request) };
   if (annotate && !prepare_annotation (&stream, args, error))
     return FALSE;
+  name = g_strconcat ("aileron.Inference.", annotate ? "StreamResponse" : method, NULL);
   if (g_str_equal (method, "StreamTranscribeClips"))
     stream.clip_count = json_array_get_length (json_object_get_array_member (args, "media_paths"));
   JsonNode *options = json_object_get_member (args, "options");
