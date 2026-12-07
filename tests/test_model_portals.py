@@ -380,7 +380,7 @@ class TestModelPortals:
         assert result.results["error_name"] == "org.freedesktop.portal.Error.NotAllowed"
         assert not daemon.calls["EnableImageInput"]
         assert not daemon.calls["MeasureRequest"]
-        assert not daemon.calls["StreamRespondGuided"]
+        assert not daemon.calls["StreamResponse"]
         assert not daemon.media
 
     @pytest.mark.parametrize(
@@ -966,7 +966,6 @@ class TestModelPortals:
         assert result.results["error_name"] == ACCESS_DENIED
         assert not daemon.media
         assert not daemon.calls["StreamResponse"]
-        assert not daemon.calls["StreamRespondGuided"]
         for use_case in ("vision.describe", "vision.ocr"):
             result = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, VISION)).call(
                 "CreateSession",
@@ -1092,16 +1091,22 @@ class TestModelPortals:
             assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
         _close_session(session)
 
-    @pytest.mark.parametrize("valid_box", [True, False])
-    def test_annotated_reply(self, daemon, portals, dbus_con, valid_box):
+    @pytest.mark.parametrize("invalid", [None, "box", "truncated_png"])
+    def test_annotated_reply(self, daemon, portals, dbus_con, invalid):
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
         )
         png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
         )
-        fd = _new_memfd("screenshot", png)
-        if not valid_box:
+        fd = _new_memfd("screenshot", png[:33] if invalid == "truncated_png" else png)
+        audio_fd = _new_memfd("audio", b"fixture")
+        parts = [
+            {"type": "input_audio", "fd_index": 1, "mime_type": "audio/wav"},
+            {"type": "input_text", "text": "Highlight the control"},
+            {"type": "input_image", "fd_index": 0, "mime_type": "Image/PnG"},
+        ]
+        if invalid == "box":
             daemon.annotation_regions[0]["xmax"] = 0
         try:
             request = xdp.Request(dbus_con, interface)
@@ -1111,14 +1116,16 @@ class TestModelPortals:
                 response = request.call(
                     "StreamAnnotate",
                     session_handle=session.handle,
-                    input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
-                    media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                    input_json=json.dumps(parts),
+                    media_fds=dbus.Array([dbus.types.UnixFd(fd), dbus.types.UnixFd(audio_fd)], signature="h"),
                     options={},
                 )
                 assert response is not None
-                if not valid_box:
+                if invalid:
                     assert response.response == 2
                     assert not any(signals.values())
+                    if invalid == "truncated_png":
+                        assert not daemon.calls["StreamResponse"]
                     return
                 assert response.response == 0, response
                 assert _payloads(signals["TokenReceived"], request, session) == [
@@ -1145,9 +1152,11 @@ class TestModelPortals:
                     "400",
                 ]
             assert len(daemon.calls["EnableImageInput"]) == 1
-            assert len(daemon.calls["StreamRespondGuided"]) == 1
+            [annotation] = daemon.calls["StreamResponse"]
+            assert json.loads(annotation["input_json"])[:-1] == parts
         finally:
             os.close(fd)
+            os.close(audio_fd)
             _close_session(session)
 
     def test_mixed_media_checks_audio_after_image_consent(

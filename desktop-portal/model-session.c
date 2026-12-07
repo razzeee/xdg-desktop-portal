@@ -58,7 +58,8 @@ struct _ModelRequest
   DexLimiter *worker_slot;
   DexLimiter *background_slot;
   gboolean has_media;
-  XdpSealedFd *annotation_source;
+  GPtrArray *annotation_media;
+  int64_t screenshot_index;
   gboolean awaiting_unary_reply;
   gboolean closed_seen;
   gboolean request_closed_seen;
@@ -887,7 +888,7 @@ model_request_free (ModelRequest *request)
   g_clear_object (&request->session);
   g_clear_object (&request->app_info);
   g_clear_object (&request->portal);
-  g_clear_object (&request->annotation_source);
+  g_clear_pointer (&request->annotation_media, g_ptr_array_unref);
   g_clear_pointer (&request->session_handle, g_free);
   g_free (request);
 }
@@ -912,21 +913,22 @@ model_request_is_exported (ModelRequest *request)
 }
 
 void
-model_request_set_annotation_source (ModelRequest *request, XdpSealedFd *source)
+model_request_set_annotation_media (ModelRequest *request, GPtrArray *media)
 {
-  g_set_object (&request->annotation_source, source);
+  request->annotation_media = g_ptr_array_ref (media);
+  request->screenshot_index = -1;
 }
 
 XdpSealedFd *
 model_request_get_annotation_source (ModelRequest *request)
 {
-  return request->annotation_source;
+  return g_ptr_array_index (request->annotation_media, request->screenshot_index);
 }
 
 gboolean
 model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **error)
 {
-  g_autoptr(GUnixFDList) fds = g_unix_fd_list_new ();
+  g_autoptr(GUnixFDList) fds = NULL;
   g_autoptr(GDBusMessage) message = NULL;
   GDBusConnection *connection = g_dbus_interface_skeleton_get_connection (request->portal);
   if (!connection || request->closed_seen || !model_request_is_exported (request))
@@ -934,7 +936,9 @@ model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **er
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Request closed");
       return FALSE;
     }
-  int index = g_unix_fd_list_append (fds, xdp_sealed_fd_get_fd (image), error);
+  int index;
+  fds = g_unix_fd_list_new ();
+  index = g_unix_fd_list_append (fds, xdp_sealed_fd_get_fd (image), error);
   if (index < 0)
     return FALSE;
   message = g_dbus_message_new_signal (DESKTOP_DBUS_PATH,
@@ -1193,7 +1197,7 @@ prompt_permission (ModelRequest *request, const char *parent, const char *capabi
 /* The private session ID is needed to retire a session created after the
  * caller disconnects. Bound the read separately from permission dialog time. */
 static JsonObject *
-create_daemon_session (ModelRequest *request, JsonObject *args, GError **error)
+create_daemon_session (ModelRequest *request, const char *method, JsonObject *args, GError **error)
 {
   static DexLimiter *creating;
   g_autoptr(DexFuture) deadline = dex_timeout_new_seconds (30);
@@ -1202,7 +1206,8 @@ create_daemon_session (ModelRequest *request, JsonObject *args, GError **error)
   if (!dex_await (dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
                                     dex_ref (deadline), dex_limiter_acquire (creating), NULL), error))
     return NULL;
-  JsonObject *reply = model_varlink_unary ("aileron.Inference.CreateSession", args, deadline, error);
+  JsonObject *reply;
+  reply = model_varlink_unary (method, args, deadline, error);
   dex_limiter_release (creating);
   return reply;
 }
@@ -1297,17 +1302,28 @@ done:
 
 static gboolean
 open_daemon_session (ModelSession *session, ModelRequest *request, const char *parent_window,
-                     const char *instructions, GError **error)
+                     const char *instructions, ModelSession *language_session, GError **error)
 {
   g_autoptr(JsonObject) args = json_object_new ();
   g_autoptr(JsonObject) reply = NULL;
   const char *app = xdp_app_info_get_id (request->app_info);
   json_object_set_string_member (args, "app_id", app);
-  json_object_set_string_member (args, "use_case", session->use_case);
-  json_object_set_string_member (args, "instructions", instructions);
-  reply = create_daemon_session (request, args, error);
+  const char *method;
+  if (language_session)
+    {
+      method = "aileron.Inference.CreateSpokenReply";
+      json_object_set_string_member (args, "language_session_id", language_session->daemon_id);
+      json_object_set_int_member (args, "request_number", language_session->last_request_number);
+    }
+  else
+    {
+      method = "aileron.Inference.CreateSession";
+      json_object_set_string_member (args, "use_case", session->use_case);
+      json_object_set_string_member (args, "instructions", instructions);
+    }
+  reply = create_daemon_session (request, method, args, error);
   if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, error))
-    reply = create_daemon_session (request, args, error);
+    reply = create_daemon_session (request, method, args, error);
   if (reply)
     {
       session->parent_window = g_strdup (parent_window);
@@ -1315,7 +1331,8 @@ open_daemon_session (ModelSession *session, ModelRequest *request, const char *p
       JsonNode *scoped = json_object_get_member (reply, "request_scoped_cancellation");
       if (!session->daemon_id)
         g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Missing daemon session ID");
-      else if (!scoped || json_node_get_value_type (scoped) != G_TYPE_BOOLEAN || !json_node_get_boolean (scoped))
+      else if (!language_session &&
+               (!scoped || json_node_get_value_type (scoped) != G_TYPE_BOOLEAN || !json_node_get_boolean (scoped)))
         {
           end_session (session);
           g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
@@ -1335,7 +1352,7 @@ model_session_open (ModelSession *session, ModelRequest *request,
                     const char *parent_window, const char *instructions)
 {
   g_autoptr(GError) error = NULL;
-  if (open_daemon_session (session, request, parent_window, instructions, &error))
+  if (open_daemon_session (session, request, parent_window, instructions, NULL, &error))
     return TRUE;
   if (request->closed_seen)
     {
@@ -1421,7 +1438,7 @@ enum {
 };
 
 static unsigned
-classify_part (JsonNode *node, gboolean annotating)
+classify_part (JsonNode *node, ModelRequest *request)
 {
   const char *type;
 
@@ -1431,10 +1448,16 @@ classify_part (JsonNode *node, gboolean annotating)
   if (g_str_equal (type, "input_image"))
     {
       JsonObject *part = json_node_get_object (node);
-      if (annotating &&
-          (json_object_get_int_member_with_default (part, "fd_index", -1) != 0 ||
-           !g_str_equal (json_object_get_string_member_with_default (part, "mime_type", ""), "image/png")))
-        return OTHER_ANNOTATION_IMAGE;
+      if (request->annotation_media)
+        {
+          int64_t index;
+          index = json_object_get_int_member_with_default (part, "fd_index", -1);
+          if (index < 0 || index >= request->annotation_media->len ||
+              (request->screenshot_index >= 0 && request->screenshot_index != index) ||
+              g_ascii_strcasecmp (json_object_get_string_member_with_default (part, "mime_type", ""), "image/png") != 0)
+            return OTHER_ANNOTATION_IMAGE;
+          request->screenshot_index = index;
+        }
       return PROMPT_IMAGE;
     }
   if (g_str_equal (type, "input_audio"))
@@ -1443,7 +1466,7 @@ classify_part (JsonNode *node, gboolean annotating)
 }
 
 static unsigned
-classify_prompt_media (JsonObject *args, gboolean annotating, GError **error)
+classify_prompt_media (JsonObject *args, ModelRequest *request, GError **error)
 {
   g_autoptr(JsonParser) parser = NULL;
   JsonNode *root;
@@ -1477,16 +1500,16 @@ classify_prompt_media (JsonObject *args, gboolean annotating, GError **error)
 
               parts = json_node_get_array (content);
               for (size_t j = 0; j < json_array_get_length (parts); j++)
-                kinds |= classify_part (json_array_get_element (parts, j), annotating);
+                kinds |= classify_part (json_array_get_element (parts, j), request);
             }
           else
-            kinds |= classify_part (item, annotating);
+            kinds |= classify_part (item, request);
         }
     }
-  if (annotating && (!(kinds & PROMPT_IMAGE) || (kinds & OTHER_ANNOTATION_IMAGE)))
+  if (request->annotation_media && (!(kinds & PROMPT_IMAGE) || (kinds & OTHER_ANNOTATION_IMAGE)))
     {
       g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
-                           "Annotation requires a single PNG screenshot at descriptor zero");
+                           "Annotation requires a single PNG screenshot");
       return 0;
     }
   if (kinds == 0)
@@ -1542,6 +1565,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   g_autoptr(ModelSession) speech = NULL;
   g_autoptr(GString) spoken_text = NULL;
   gboolean spoken = g_str_equal (method, "StreamSpokenResponse");
+  gboolean generated;
   gboolean synth = g_str_equal (method, "StreamSynthesize");
   gboolean measuring = g_str_equal (method, "MeasureRequest");
   gboolean prewarming = g_str_equal (method, "Prewarm");
@@ -1571,10 +1595,10 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       unsigned *pool = &media_calls;
       if (json_object_has_member (args, "media_paths") && !g_str_equal (method, "StreamTranscribeClips"))
         {
-          prompt_media = classify_prompt_media (args, request->annotation_source != NULL, &error);
+          prompt_media = classify_prompt_media (args, request, &error);
           if (!prompt_media)
             goto out;
-          if (prompt_media & ~session->enabled_prompt_media)
+          if (spoken || (prompt_media & ~session->enabled_prompt_media))
             pool = &pending_media_calls;
         }
       if (!claim_media_slot (pool, &error))
@@ -1611,34 +1635,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       if (!authorize_prompt_media (request, session, args, prompt_media, &error))
         goto out;
       session->enabled_prompt_media |= prompt_media;
-      if (media_slot == &pending_media_calls)
-        {
-          if (!claim_media_slot (&media_calls, &error))
-            goto out;
-          pending_media_calls--;
-          media_slot = &media_calls;
-        }
     }
-  if (options && g_str_equal (json_object_get_string_member_with_default (
-             json_node_get_object (options), "execution_mode", ""), "background"))
-    {
-      if (!background)
-        background = dex_limiter_new (8);
-      if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (background), NULL), &error))
-        goto out;
-      request->background_slot = background;
-    }
-  if (spoken)
-    {
-      speech = g_object_new (MODEL_TYPE_SESSION, NULL);
-      speech->use_case = g_strdup ("speech.synthesize");
-      if (!open_daemon_session (speech, request, session->parent_window, "", &error))
-        goto out;
-      spoken_text = g_string_new (NULL);
-    }
-  if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (workers), NULL), &error))
-    goto out;
-  request->worker_slot = workers;
   if (session->ending)
     {
       g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CLOSED, "Session is closing");
@@ -1670,6 +1667,35 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         }
       json_object_set_int_member (args, "request_number", ++session->last_request_number);
     }
+  if (spoken)
+    {
+      speech = g_object_new (MODEL_TYPE_SESSION, NULL);
+      speech->use_case = g_strdup ("speech.synthesize");
+      if (!open_daemon_session (speech, request, session->parent_window, NULL, session, &error))
+        goto out;
+      spoken_text = g_string_new (NULL);
+    }
+  if (media_slot == &pending_media_calls)
+    {
+      if (!claim_media_slot (&media_calls, &error))
+        goto out;
+      pending_media_calls--;
+      media_slot = &media_calls;
+    }
+  if (options && g_str_equal (json_object_get_string_member_with_default (
+             json_node_get_object (options), "execution_mode", ""), "background"))
+    {
+      if (!background)
+        background = dex_limiter_new (8);
+      if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (background), NULL), &error))
+        goto out;
+      request->background_slot = background;
+    }
+  if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (workers), NULL), &error))
+    goto out;
+  request->worker_slot = workers;
+  if (request->closed_seen || session->ending)
+    goto out;
   /* MeasureRequest is unnumbered. Drain its reply with the session slot held
    * so a session-wide cancellation cannot affect a subsequent request. */
   request->awaiting_unary_reply = prewarming || measuring;
@@ -1677,14 +1703,16 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
     request->active_session = session;
   model_request_emit_signal (request, "ModelLoading",
     g_variant_new ("(oos)", model_request_get_handle (request), request->session_handle, "preparing model"));
-  gboolean generated = model_stream_call (request, speech ? "StreamResponse" : method, args, streaming,
-                                          request->has_media || request->awaiting_unary_reply,
-                                          closed, spoken_text, &results, &error);
+  generated = model_stream_call (request, speech ? "StreamResponse" : method, args, streaming,
+                                 request->has_media || request->awaiting_unary_reply,
+                                 closed, spoken_text, &results, &error);
   if (speech && generated && !request->closed_seen)
     {
-      g_autoptr(JsonObject) synthesis = json_object_new ();
-      g_autoptr(JsonObject) settings = json_object_new ();
+      g_autoptr(JsonObject) synthesis = NULL;
+      g_autoptr(JsonObject) settings = NULL;
       g_autoptr(GVariant) unused = NULL;
+      synthesis = json_object_new ();
+      settings = json_object_new ();
       json_object_set_string_member (settings, "voice_id", "");
       json_object_set_string_member (settings, "language_hint", "");
       json_object_set_string_member (settings, "execution_mode", json_object_get_string_member_with_default (

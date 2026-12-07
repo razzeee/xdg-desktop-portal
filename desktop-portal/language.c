@@ -408,7 +408,7 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
           model_request_emit_error (request, error);
           return G_DBUS_METHOD_INVOCATION_HANDLED;
         }
-      model_request_set_annotation_source (request, g_ptr_array_index (sealed_fds, 0));
+      model_request_set_annotation_media (request, sealed_fds);
     }
   else if (g_str_equal (method, "StreamSpokenResponse"))
     xdp_dbus_language1_complete_stream_spoken_response (object, invocation, NULL, model_request_get_handle (request));

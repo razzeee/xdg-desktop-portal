@@ -270,16 +270,16 @@
     <!--
         StreamAnnotate:
         @session_handle: A language generation session
-        @input_json: A generation prompt referencing the screenshot as input_image at fd_index 0
-        @media_fds: Sealable memfds, with the PNG screenshot first
+        @input_json: A generation prompt referencing the PNG screenshot as input_image
+        @media_fds: Sealable memfds referenced by fd_index
         @options: Generation options
         @handle: The request handle
 
         Since version 4. Answer a question and highlight relevant regions of
         the screenshot. Supply one PNG (at most 8 MiB and 33,554,432 pixels).
         Text and audio parts use the same format and grants as StreamResponse.
-        On success ImageReceived carries the annotated screenshot and the final
-        TokenReceived carries the answer. Wait for Request::Response for completion.
+        On success ImageReceived carries the annotated screenshot first. The final
+        TokenReceived follows with the answer. Wait for Request::Response for completion.
     -->
     <method name="StreamAnnotate">
       <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
@@ -485,10 +485,11 @@
         @request_handle: Request that produced this event
         @session_handle: Language session used by the request
         @token: Next text fragment, which may be empty on the terminal event
-        @done: Whether this is the terminal stream event for the request
+        @done: Whether this is the final text event for the request
 
-        Emitted in order during StreamResponse. When @done is true, no later
-        stream payload signal is emitted for @request_handle.
+        Emitted in order during StreamResponse, StreamAnnotate and StreamSpokenResponse.
+        When @done is true, the text stream has ended. StreamSpokenResponse
+        can still emit AudioReceived for this request.
     -->
     <signal name="TokenReceived">
       <arg type="o" name="request_handle"/>

@@ -36,7 +36,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     "reason": "available",
                 }
             }
-        elif method == "CreateSession":
+        elif method in ("CreateSession", "CreateSpokenReply"):
             with self.session_lock:
                 self.session_count += 1
                 index = self.session_count
@@ -67,6 +67,13 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     "measurement_kind": "exact",
                 }
             }
+        elif method == "StreamResponse" and "response_schema" in params["options"]:
+            snapshot = {
+                "answer": "Here is the highlighted control.",
+                "regions": self.annotation_regions,
+            }
+            yield {"event": {"kind": "snapshot", "snapshot_json": json.dumps(snapshot)}}
+            yield {"event": {"kind": "completed", "finish_reason": "stop"}}
         elif method == "StreamResponse":
             for kind, text in [
                 ("reasoning", "Private reasoning"),
@@ -85,15 +92,6 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     },
                 }
             }
-        elif method == "StreamRespondGuided" and "regions" in json.loads(
-            params["options"].get("response_schema", "{}")
-        ).get("properties", {}):
-            snapshot = {
-                "answer": "Here is the highlighted control.",
-                "regions": self.annotation_regions,
-            }
-            yield {"event": {"kind": "snapshot", "snapshot_json": json.dumps(snapshot)}}
-            yield {"event": {"kind": "completed", "finish_reason": "stop"}}
         elif method.endswith("Guided"):
             yield {"event": {"kind": "answer", "text": "partial text"}}
             yield {
@@ -226,6 +224,7 @@ class Handler(socketserver.BaseRequestHandler):
         decision: bool | None = True
         if server.prompt and method in (
             "CreateSession",
+            "CreateSpokenReply",
             "EnableImageInput",
             "EnableAudioInput",
         ):
@@ -238,6 +237,8 @@ class Handler(socketserver.BaseRequestHandler):
                     capability = "language.generate"
                 elif capability in ("vision.describe", "vision.ocr"):
                     capability = "vision.image_to_text"
+            elif method == "CreateSpokenReply":
+                app_id, capability = params["app_id"], "speech.synthesize"
             else:
                 app_id, capability = (
                     server.session_apps[params["session_id"]],

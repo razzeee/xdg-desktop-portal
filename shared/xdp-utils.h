@@ -27,6 +27,7 @@ typedef enum
 {
   XDP_ICON_TYPE_DESKTOP,
   XDP_ICON_TYPE_NOTIFICATION,
+  XDP_ICON_TYPE_SCREENSHOT,
 } XdpIconType;
 
 gboolean xdp_validate_icon (XdpSealedFd  *icon,
@@ -35,6 +36,7 @@ gboolean xdp_validate_icon (XdpSealedFd  *icon,
                             char        **out_size);
 
 gboolean xdp_validate_sound (XdpSealedFd *sound);
+gboolean xdp_validate_screenshot (XdpSealedFd *source, uint32_t *width, uint32_t *height);
 
 typedef void (*XdpPeerDisconnectCallback) (const char *name,
                                            gpointer    user_data);
