@@ -1105,10 +1105,18 @@ class TestModelPortals:
         launcher.write_text(
             "#!/usr/bin/python3\n"
             "import os, socket, sys\n"
+            "index = sys.argv.index('--dbus-fd') + 1\n"
+            "control = socket.socket(fileno=int(sys.argv[index]))\n"
             "idle, peer = socket.socketpair()\n"
-            "peer.set_inheritable(True)\n"
+            "if os.fork() == 0:\n"
+            "    idle.close()\n"
+            "    while control.recv(4096):\n"
+            "        pass\n"
+            "    os._exit(0)\n"
+            "control.close()\n"
+            "peer.close()\n"
             "idle.set_inheritable(True)\n"
-            "sys.argv[sys.argv.index('--dbus-fd') + 1] = str(idle.fileno())\n"
+            "sys.argv[index] = str(idle.fileno())\n"
             f"os.execv({str(real_launcher)!r}, sys.argv)\n"
         )
         launcher.chmod(0o755)
