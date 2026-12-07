@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 #include <gio/gunixfdlist.h>
 #include <json-glib/json-glib.h>
 
@@ -99,7 +101,7 @@ void model_request_emit_signal (ModelRequest *request,
 gboolean model_request_flush (ModelRequest *request, GError **error);
 void model_request_set_annotation_media (ModelRequest *request, GPtrArray *media);
 XdpSealedFd *model_request_get_annotation_source (ModelRequest *request);
-gboolean model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **error);
+bool model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **error);
 
 GVariant *model_generation_options_from_vardict (GVariant *options,
                                                  gboolean guided,

@@ -783,7 +783,7 @@ validate_image (XdpSealedFd *icon, XdpIconType icon_type)
   return g_steal_pointer (&key_file);
 }
 
-gboolean
+bool
 xdp_validate_screenshot (XdpSealedFd *source, uint32_t *width, uint32_t *height)
 {
   g_autoptr(GKeyFile) result = NULL;

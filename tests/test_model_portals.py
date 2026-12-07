@@ -10,6 +10,7 @@ import os
 import socket
 import threading
 import xml.etree.ElementTree as ET
+import zlib
 from contextlib import contextmanager
 from itertools import count
 
@@ -1091,22 +1092,33 @@ class TestModelPortals:
             assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
         _close_session(session)
 
-    @pytest.mark.parametrize("invalid", [None, "box", "truncated_png"])
-    def test_annotated_reply(self, daemon, portals, dbus_con, invalid):
+    @pytest.mark.parametrize("case", ["small", "size_limit", "too_large", "box", "truncated_png"])
+    def test_annotated_reply(self, daemon, portals, dbus_con, case):
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
         )
         png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
         )
-        fd = _new_memfd("screenshot", png[:33] if invalid == "truncated_png" else png)
+        if case in ("size_limit", "too_large"):
+            size = 7 * 1024 * 1024 + (case == "too_large")
+            padding = bytes(size - len(png) - 12)
+            chunk = b"vpAg" + padding
+            png = (
+                png[:-12]
+                + len(padding).to_bytes(4, "big")
+                + chunk
+                + zlib.crc32(chunk).to_bytes(4, "big")
+                + png[-12:]
+            )
+        fd = _new_memfd("screenshot", png[:33] if case == "truncated_png" else png)
         audio_fd = _new_memfd("audio", b"fixture")
         parts = [
             {"type": "input_audio", "fd_index": 1, "mime_type": "audio/wav"},
             {"type": "input_text", "text": "Highlight the control"},
             {"type": "input_image", "fd_index": 0, "mime_type": "Image/PnG"},
         ]
-        if invalid == "box":
+        if case == "box":
             daemon.annotation_regions[0]["xmax"] = 0
         try:
             request = xdp.Request(dbus_con, interface)
@@ -1121,10 +1133,10 @@ class TestModelPortals:
                     options={},
                 )
                 assert response is not None
-                if invalid:
+                if case in ("box", "too_large", "truncated_png"):
                     assert response.response == 2
                     assert not any(signals.values())
-                    if invalid == "truncated_png":
+                    if case != "box":
                         assert not daemon.calls["StreamResponse"]
                     return
                 assert response.response == 0, response

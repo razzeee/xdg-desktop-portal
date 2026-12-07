@@ -925,7 +925,7 @@ model_request_get_annotation_source (ModelRequest *request)
   return g_ptr_array_index (request->annotation_media, request->screenshot_index);
 }
 
-gboolean
+bool
 model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **error)
 {
   g_autoptr(GUnixFDList) fds = NULL;
@@ -1300,7 +1300,7 @@ done:
   return retry;
 }
 
-static gboolean
+static bool
 open_daemon_session (ModelSession *session, ModelRequest *request, const char *parent_window,
                      const char *instructions, ModelSession *language_session, GError **error)
 {

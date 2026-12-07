@@ -133,7 +133,8 @@ validate_icon (int input_fd)
       uint32_t dimensions[2];
       uint64_t pixels;
       size_t len;
-      const uint8_t *png = g_bytes_get_data (bytes, &len);
+      const uint8_t *png;
+      png = g_bytes_get_data (bytes, &len);
       if (len < 45 || memcmp (png, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16) != 0 ||
           memcmp (png + len - 12, "\0\0\0\0IEND\xae\x42\x60\x82", 12) != 0)
         return 1;

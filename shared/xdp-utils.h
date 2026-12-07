@@ -5,6 +5,7 @@
 #pragma once
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -36,7 +37,7 @@ gboolean xdp_validate_icon (XdpSealedFd  *icon,
                             char        **out_size);
 
 gboolean xdp_validate_sound (XdpSealedFd *sound);
-gboolean xdp_validate_screenshot (XdpSealedFd *source, uint32_t *width, uint32_t *height);
+bool xdp_validate_screenshot (XdpSealedFd *source, uint32_t *width, uint32_t *height);
 
 typedef void (*XdpPeerDisconnectCallback) (const char *name,
                                            gpointer    user_data);

@@ -192,7 +192,7 @@ annotation_coordinate (JsonObject *box, const char *name)
   return json_node_get_int (value);
 }
 
-static gboolean
+static bool
 annotation_reply (Stream *s, GError **error)
 {
   g_autoptr(JsonParser) parser = NULL;
@@ -219,7 +219,8 @@ annotation_reply (Stream *s, GError **error)
   if (!bytes)
     return FALSE;
   size_t size;
-  const uint8_t *png = g_bytes_get_data (bytes, &size);
+  const uint8_t *png;
+  png = g_bytes_get_data (bytes, &size);
   g_autoptr(GString) svg = NULL;
   svg = g_string_new (NULL);
   g_string_append_printf (svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" "
@@ -633,7 +634,7 @@ validate_screenshot (gpointer source)
   return dex_future_new_take_variant (g_variant_new ("(uu)", width, height));
 }
 
-static gboolean
+static bool
 prepare_annotation (Stream *stream, JsonObject *args, GError **error)
 {
   g_autoptr(GVariant) dimensions = NULL;
