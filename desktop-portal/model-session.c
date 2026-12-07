@@ -1305,11 +1305,12 @@ static bool
 open_daemon_session (ModelSession *session, ModelRequest *request, const char *parent_window,
                      const char *instructions, ModelSession *language_session, GError **error)
 {
-  g_autoptr(JsonObject) args = json_object_new ();
+  g_autoptr(JsonObject) args = NULL;
   g_autoptr(JsonObject) reply = NULL;
   const char *app = xdp_app_info_get_id (request->app_info);
-  json_object_set_string_member (args, "app_id", app);
   const char *method;
+  args = json_object_new ();
+  json_object_set_string_member (args, "app_id", app);
   if (language_session)
     {
       method = "aileron.Inference.CreateSpokenReply";

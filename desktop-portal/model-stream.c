@@ -199,6 +199,7 @@ annotation_coordinate (JsonObject *box, const char *name)
 static bool
 annotation_reply (Stream *s, GError **error)
 {
+  g_autoptr(GError) cause = NULL;
   g_autoptr(JsonParser) parser = NULL;
   JsonNode *root, *regions;
   JsonObject *object;
@@ -222,9 +223,13 @@ annotation_reply (Stream *s, GError **error)
     return invalid (error, "Too many annotation regions");
 
   g_autoptr(GBytes) bytes = NULL;
-  bytes = xdp_sealed_fd_get_bytes (model_request_get_annotation_source (s->request), error);
+  bytes = xdp_sealed_fd_get_bytes (model_request_get_annotation_source (s->request), &cause);
   if (!bytes)
-    return FALSE;
+    {
+      g_debug ("Could not map screenshot: %s", cause->message);
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED, "Could not read screenshot");
+      return false;
+    }
   size_t size;
   const uint8_t *png;
   png = g_bytes_get_data (bytes, &size);
@@ -261,9 +266,19 @@ annotation_reply (Stream *s, GError **error)
   g_autoptr(GBytes) document = NULL;
   g_autoptr(XdpSealedFd) image = NULL;
   document = g_string_free_to_bytes (g_steal_pointer (&svg));
-  image = xdp_sealed_fd_new_from_bytes (document, error);
-  if (!image || !model_request_emit_image (s->request, image, error))
-    return FALSE;
+  image = xdp_sealed_fd_new_from_bytes (document, &cause);
+  if (!image || !model_request_emit_image (s->request, image, &cause))
+    {
+      if (g_error_matches (cause, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_CANCELLED, "Request closed");
+      else
+        {
+          g_debug ("Could not deliver annotated screenshot: %s", cause->message);
+          g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED,
+                               "Could not deliver annotated screenshot");
+        }
+      return false;
+    }
   emit_text (s, "TokenReceived", answer, TRUE);
   return TRUE;
 }

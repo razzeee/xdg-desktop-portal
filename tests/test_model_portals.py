@@ -8,12 +8,15 @@ import fcntl
 import json
 import os
 import select
+import signal
 import socket
+import struct
 import threading
 import xml.etree.ElementTree as ET
 import zlib
 from contextlib import contextmanager
 from itertools import count
+from pathlib import Path
 
 import dbus
 import pytest
@@ -1096,23 +1099,36 @@ class TestModelPortals:
             assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
         _close_session(session)
 
-    def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdp_bin_path, tmp_path):
+    def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdg_desktop_portal):
         interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
-        launcher = xdp_bin_path / "bwrap"
-        real_launcher = launcher.resolve(strict=True)
-        pid_file = tmp_path / "decoder.pid"
-        launcher.unlink()
-        launcher.write_text(f'#!/bin/sh\necho $$ > "{pid_file}"\nexec /bin/sleep 20\n')
-        launcher.chmod(0o755)
-        fd = _new_memfd("screenshot", SCREENSHOT_PNG)
+
+        def chunk(name, data):
+            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+        png = (
+            SCREENSHOT_PNG[:8]
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 4096, 4096, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(4096 * (4096 * 3 + 1))))
+            + SCREENSHOT_PNG[-12:]
+        )
+        fd = _new_memfd("screenshot", png)
         decoder = None
 
         def decoder_started():
             nonlocal decoder
-            if not pid_file.exists() or not (pid := pid_file.read_text().strip()):
-                return False
-            decoder = os.pidfd_open(int(pid))
-            return True
+            children = [xdg_desktop_portal.pid]
+            while children:
+                proc = Path("/proc") / str(children.pop())
+                try:
+                    if (proc / "comm").read_text().startswith("glycin-"):
+                        decoder = os.pidfd_open(int(proc.name))
+                        signal.pidfd_send_signal(decoder, signal.SIGSTOP)
+                        return True
+                    for task in (proc / "task").iterdir():
+                        children.extend(map(int, (task / "children").read_text().split()))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            return False
 
         def annotate(request):
             return request.call(
@@ -1131,11 +1147,13 @@ class TestModelPortals:
             exited.register(decoder, select.POLLIN)
             assert exited.poll(5000), "Closing the request left the screenshot decoder running"
             assert not daemon.calls["StreamResponse"]
-            launcher.unlink()
-            launcher.symlink_to(real_launcher)
             assert annotate(xdp.Request(dbus_con, interface)).response == 0
         finally:
             if decoder is not None:
+                try:
+                    signal.pidfd_send_signal(decoder, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
                 os.close(decoder)
             os.close(fd)
             _close_session(session)
