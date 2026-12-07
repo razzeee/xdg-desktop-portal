@@ -7,6 +7,7 @@ import base64
 import fcntl
 import json
 import os
+import select
 import socket
 import threading
 import xml.etree.ElementTree as ET
@@ -76,6 +77,9 @@ VISION_STREAMS = (
 )
 
 _session_tokens = count()
+SCREENSHOT_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+)
 
 
 @pytest.fixture
@@ -1092,6 +1096,50 @@ class TestModelPortals:
             assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
         _close_session(session)
 
+    def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdp_bin_path, tmp_path):
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+        launcher = xdp_bin_path / "bwrap"
+        real_launcher = launcher.resolve(strict=True)
+        pid_file = tmp_path / "decoder.pid"
+        launcher.unlink()
+        launcher.write_text(f'#!/bin/sh\necho $$ > "{pid_file}"\nexec /bin/sleep 20\n')
+        launcher.chmod(0o755)
+        fd = _new_memfd("screenshot", SCREENSHOT_PNG)
+        decoder = None
+
+        def decoder_started():
+            nonlocal decoder
+            if not pid_file.exists() or not (pid := pid_file.read_text().strip()):
+                return False
+            decoder = os.pidfd_open(int(pid))
+            return True
+
+        def annotate(request):
+            return request.call(
+                "StreamAnnotate",
+                session_handle=session.handle,
+                input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
+                media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={},
+            )
+
+        try:
+            request = xdp.Request(dbus_con, interface)
+            with _close_when(request, decoder_started):
+                assert annotate(request) is None
+            exited = select.poll()
+            exited.register(decoder, select.POLLIN)
+            assert exited.poll(5000), "Closing the request left the screenshot decoder running"
+            assert not daemon.calls["StreamResponse"]
+            launcher.unlink()
+            launcher.symlink_to(real_launcher)
+            assert annotate(xdp.Request(dbus_con, interface)).response == 0
+        finally:
+            if decoder is not None:
+                os.close(decoder)
+            os.close(fd)
+            _close_session(session)
+
     @pytest.mark.parametrize(
         "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels"]
     )
@@ -1099,9 +1147,7 @@ class TestModelPortals:
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
         )
-        png = base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
-        )
+        png = SCREENSHOT_PNG
         if case == "corrupt_pixels":
             png = png.replace(b"IDAT\x78\x9c", b"IDAT\x00\x00")
         if case in ("size_limit", "too_large"):
@@ -1140,6 +1186,8 @@ class TestModelPortals:
                 if case in ("box", "too_large", "truncated_png", "corrupt_pixels"):
                     assert response.response == 2
                     assert not any(signals.values())
+                    if case == "corrupt_pixels":
+                        assert response.results["error"] == "Could not decode screenshot"
                     if case != "box":
                         assert not daemon.calls["StreamResponse"]
                     return

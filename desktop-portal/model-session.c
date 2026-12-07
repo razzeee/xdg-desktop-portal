@@ -1200,16 +1200,17 @@ static JsonObject *
 create_daemon_session (ModelRequest *request, const char *method, JsonObject *args, GError **error)
 {
   static DexLimiter *creating;
-  g_autoptr(DexFuture) deadline = dex_timeout_new_seconds (30);
+  g_autoptr(DexFuture) deadline = NULL;
+  g_autoptr(JsonObject) reply = NULL;
+  deadline = dex_timeout_new_seconds (30);
   if (!creating)
     creating = dex_limiter_new (8);
   if (!dex_await (dex_future_first (dex_ref (DEX_FUTURE (request->closed)),
                                     dex_ref (deadline), dex_limiter_acquire (creating), NULL), error))
     return NULL;
-  JsonObject *reply;
   reply = model_varlink_unary (method, args, deadline, error);
   dex_limiter_release (creating);
-  return reply;
+  return g_steal_pointer (&reply);
 }
 
 typedef enum {
@@ -1438,7 +1439,7 @@ enum {
 };
 
 static unsigned
-classify_part (JsonNode *node, ModelRequest *request)
+classify_part (JsonNode *node, int64_t *screenshot_index, size_t media_count)
 {
   const char *type;
 
@@ -1447,16 +1448,17 @@ classify_part (JsonNode *node, ModelRequest *request)
   type = json_object_get_string_member_with_default (json_node_get_object (node), "type", "");
   if (g_str_equal (type, "input_image"))
     {
-      JsonObject *part = json_node_get_object (node);
-      if (request->annotation_media)
+      if (screenshot_index)
         {
+          JsonObject *part;
           int64_t index;
+          part = json_node_get_object (node);
           index = json_object_get_int_member_with_default (part, "fd_index", -1);
-          if (index < 0 || index >= request->annotation_media->len ||
-              (request->screenshot_index >= 0 && request->screenshot_index != index) ||
+          if (index < 0 || (uint64_t) index >= media_count ||
+              (*screenshot_index >= 0 && *screenshot_index != index) ||
               g_ascii_strcasecmp (json_object_get_string_member_with_default (part, "mime_type", ""), "image/png") != 0)
             return OTHER_ANNOTATION_IMAGE;
-          request->screenshot_index = index;
+          *screenshot_index = index;
         }
       return PROMPT_IMAGE;
     }
@@ -1466,12 +1468,14 @@ classify_part (JsonNode *node, ModelRequest *request)
 }
 
 static unsigned
-classify_prompt_media (JsonObject *args, ModelRequest *request, GError **error)
+classify_prompt_media (JsonObject *args, int64_t *screenshot_index, GError **error)
 {
   g_autoptr(JsonParser) parser = NULL;
   JsonNode *root;
   unsigned kinds = 0;
+  size_t media_count;
 
+  media_count = json_array_get_length (json_object_get_array_member (args, "media_paths"));
   parser = json_parser_new ();
   if (!json_parser_load_from_data (parser, generation_input (args), -1, NULL))
     {
@@ -1500,13 +1504,13 @@ classify_prompt_media (JsonObject *args, ModelRequest *request, GError **error)
 
               parts = json_node_get_array (content);
               for (size_t j = 0; j < json_array_get_length (parts); j++)
-                kinds |= classify_part (json_array_get_element (parts, j), request);
+                kinds |= classify_part (json_array_get_element (parts, j), screenshot_index, media_count);
             }
           else
-            kinds |= classify_part (item, request);
+            kinds |= classify_part (item, screenshot_index, media_count);
         }
     }
-  if (request->annotation_media && (!(kinds & PROMPT_IMAGE) || (kinds & OTHER_ANNOTATION_IMAGE)))
+  if (screenshot_index && (!(kinds & PROMPT_IMAGE) || (kinds & OTHER_ANNOTATION_IMAGE)))
     {
       g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
                            "Annotation requires a single PNG screenshot");
@@ -1595,7 +1599,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       unsigned *pool = &media_calls;
       if (json_object_has_member (args, "media_paths") && !g_str_equal (method, "StreamTranscribeClips"))
         {
-          prompt_media = classify_prompt_media (args, request, &error);
+          prompt_media = classify_prompt_media (args, request->annotation_media ? &request->screenshot_index : NULL, &error);
           if (!prompt_media)
             goto out;
           if (spoken || (prompt_media & ~session->enabled_prompt_media))
