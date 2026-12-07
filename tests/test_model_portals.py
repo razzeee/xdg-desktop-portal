@@ -983,6 +983,115 @@ class TestModelPortals:
             ("vision.image_to_text", False),
         ]
 
+    @pytest.mark.parametrize("allow_speech", [False, True])
+    def test_spoken_reply(self, daemon, portals, dbus_con, xdp_app_info, allow_speech):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        daemon.prompt = True
+        daemon.permissions[(xdp_app_info.app_id, "speech.synthesize")] = allow_speech
+        request = xdp.Request(dbus_con, interface)
+        with _record_signals(
+            dbus_con, LANGUAGE, ("TokenReceived", "AudioReceived")
+        ) as signals:
+            response = request.call(
+                "StreamSpokenResponse",
+                session_handle=session.handle,
+                input_json="[]",
+                media_fds=dbus.Array([], signature="h"),
+                options={},
+            )
+        assert response is not None
+        if allow_speech:
+            assert response.response == 0
+            assert _payloads(signals["TokenReceived"], request, session) == [
+                ("Hello", False),
+                (" world", False),
+                ("", True),
+            ]
+            assert _payloads(signals["AudioReceived"], request, session) == [
+                (b"\x01\x00\x02\x00", 24000, 1, "s16le", False),
+                (b"\x03\x00\x04\x00", 24000, 1, "s16le", False),
+                (b"", 24000, 1, "s16le", True),
+            ]
+            [speech] = daemon.calls["StreamSynthesize"]
+            assert speech["text"] == "Hello world"
+            assert (
+                speech["session_id"] != daemon.calls["StreamResponse"][0]["session_id"]
+            )
+            xdp.wait_for(
+                lambda: {"session_id": speech["session_id"]}
+                in daemon.calls["EndSession"]
+            )
+        else:
+            assert response.results["error_name"] == ACCESS_DENIED
+            assert not any(signals.values())
+            assert not daemon.calls["StreamResponse"]
+            assert not daemon.calls["StreamSynthesize"]
+        _close_session(session)
+
+    @pytest.mark.parametrize(
+        "xdp_app_info",
+        [
+            xdp.AppInfoFlatpak(
+                entitlements_version=1,
+                entitlements=[f"org.freedesktop.portal.{LANGUAGE}"],
+            )
+        ],
+        indirect=True,
+    )
+    def test_spoken_reply_requires_speech_entitlement(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        response = xdp.Request(dbus_con, interface).call(
+            "StreamSpokenResponse",
+            session_handle=session.handle,
+            input_json="[]",
+            media_fds=dbus.Array([], signature="h"),
+            options={},
+        )
+        assert (
+            response is not None
+            and response.results["error_name"]
+            == "org.freedesktop.portal.Error.NotAllowed"
+        )
+        assert len(daemon.calls["CreateSession"]) == 1
+        assert not daemon.calls["StreamResponse"]
+        _close_session(session)
+
+    @pytest.mark.parametrize("phase", ["StreamResponse", "StreamSynthesize"])
+    def test_cancel_spoken_reply(self, daemon, portals, dbus_con, phase):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        request = xdp.Request(dbus_con, interface)
+        params = dict(
+            session_handle=session.handle,
+            input_json="[]",
+            media_fds=dbus.Array([], signature="h"),
+        )
+        daemon.stall = phase
+        with _record_signals(dbus_con, LANGUAGE, ("AudioReceived",)) as signals:
+            with _close_when(request, lambda: bool(daemon.calls[phase])):
+                assert (
+                    request.call("StreamSpokenResponse", **params, options={}) is None
+                )
+            active = daemon.calls[phase][0]
+            xdp.wait_for(
+                lambda: {
+                    "session_id": active["session_id"],
+                    "request_number": active["request_number"],
+                }
+                in daemon.calls["CancelRequest"]
+            )
+            daemon.release.set()
+            next_request = xdp.Request(dbus_con, interface)
+            reply = next_request.call("StreamSpokenResponse", **params, options={})
+            assert reply is not None and reply.response == 0
+            assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
+        _close_session(session)
+
     @pytest.mark.parametrize("valid_box", [True, False])
     def test_annotated_reply(self, daemon, portals, dbus_con, valid_box):
         interface, session, _, _ = _create_session(
@@ -1453,7 +1562,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal, version in ((LANGUAGE, 4), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
+        for portal, version in ((LANGUAGE, 5), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
             xdp.check_version(dbus_con, portal, version)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)

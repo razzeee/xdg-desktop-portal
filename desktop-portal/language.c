@@ -410,6 +410,8 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
         }
       model_request_set_annotation_source (request, g_ptr_array_index (sealed_fds, 0));
     }
+  else if (g_str_equal (method, "StreamSpokenResponse"))
+    xdp_dbus_language1_complete_stream_spoken_response (object, invocation, NULL, model_request_get_handle (request));
   else
     xdp_dbus_language1_complete_stream_response (object, invocation, NULL, model_request_get_handle (request));
   model_request_run (request, session, method, args);
@@ -753,6 +755,7 @@ language_iface_init (XdpDbusLanguage1Iface *iface)
   iface->handle_stream_response = handle_language_stream_response;
   iface->handle_stream_respond_guided = handle_language_stream_respond_guided;
   iface->handle_stream_annotate = handle_language_stream_response;
+  iface->handle_stream_spoken_response = handle_language_stream_response;
   iface->handle_stream_submit_tool_results_guided = handle_language_stream_submit_tool_results_guided;
   iface->handle_stream_embed = handle_language_stream_embed;
   iface->handle_stream_classify = handle_language_stream_classify;
@@ -790,7 +793,7 @@ language_new (XdpContext *context)
   language->context = context;
   language->sessions = model_session_store_new ();
 
-  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 4);
+  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 5);
 
   return language;
 }

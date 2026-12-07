@@ -779,7 +779,8 @@ model_request_on_closed (GObject      *object,
     return;
 
   request->closed_seen = TRUE;
-  if (request->request_closed_seen && request->active_session &&
+  if (request->active_session &&
+      (request->request_closed_seen || request->active_session->session != request->session) &&
       request->active_session->daemon_id)
     {
       ModelSession *session = request->active_session;
@@ -1294,43 +1295,56 @@ done:
   return retry;
 }
 
-gboolean
-model_session_open (ModelSession *session, ModelRequest *request,
-                    const char *parent_window, const char *instructions)
+static gboolean
+open_daemon_session (ModelSession *session, ModelRequest *request, const char *parent_window,
+                     const char *instructions, GError **error)
 {
   g_autoptr(JsonObject) args = json_object_new ();
   g_autoptr(JsonObject) reply = NULL;
-  g_autoptr(GError) error = NULL;
   const char *app = xdp_app_info_get_id (request->app_info);
   json_object_set_string_member (args, "app_id", app);
   json_object_set_string_member (args, "use_case", session->use_case);
   json_object_set_string_member (args, "instructions", instructions);
-  reply = create_daemon_session (request, args, &error);
-  if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, &error))
-    reply = create_daemon_session (request, args, &error);
+  reply = create_daemon_session (request, args, error);
+  if (!reply && !request->closed_seen && should_retry_after_permission_prompt (request, parent_window, session->use_case, error))
+    reply = create_daemon_session (request, args, error);
   if (reply)
     {
       session->parent_window = g_strdup (parent_window);
       session->daemon_id = g_strdup (json_object_get_string_member_with_default (reply, "session_id", NULL));
       JsonNode *scoped = json_object_get_member (reply, "request_scoped_cancellation");
       if (!session->daemon_id)
-        g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Missing daemon session ID");
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Missing daemon session ID");
       else if (!scoped || json_node_get_value_type (scoped) != G_TYPE_BOOLEAN || !json_node_get_boolean (scoped))
         {
           end_session (session);
-          g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+          g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                                "The model daemon does not support request-scoped cancellation");
         }
     }
   if (request->closed_seen)
     {
       end_session (session);
+      return FALSE;
+    }
+  return *error == NULL;
+}
+
+gboolean
+model_session_open (ModelSession *session, ModelRequest *request,
+                    const char *parent_window, const char *instructions)
+{
+  g_autoptr(GError) error = NULL;
+  if (open_daemon_session (session, request, parent_window, instructions, &error))
+    return TRUE;
+  if (request->closed_seen)
+    {
       model_request_cancel_if_session_closed (request);
       return FALSE;
     }
   if (error)
     model_request_emit_error (request, error);
-  return error == NULL;
+  return FALSE;
 }
 
 static char *
@@ -1525,6 +1539,9 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   DexLimiter *workers = data_workers ();
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) results = NULL;
+  g_autoptr(ModelSession) speech = NULL;
+  g_autoptr(GString) spoken_text = NULL;
+  gboolean spoken = g_str_equal (method, "StreamSpokenResponse");
   gboolean synth = g_str_equal (method, "StreamSynthesize");
   gboolean measuring = g_str_equal (method, "MeasureRequest");
   gboolean prewarming = g_str_equal (method, "Prewarm");
@@ -1534,6 +1551,18 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   DexFuture *closed = DEX_FUTURE (request->closed);
   JsonNode *options = json_object_get_member (args, "options");
 
+  if (spoken)
+    {
+      if (!xdp_context_is_experimental_portal_enabled (request->context, "SpokenLanguage1"))
+        {
+          g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_NOT_ALLOWED,
+                               "SpokenLanguage1 is disabled");
+          goto out;
+        }
+      if (!xdp_entitlements_check (xdp_app_info_get_entitlements (request->app_info), &error,
+                                   XDP_ENTITLEMENT_SPOKEN_LANGUAGE, 0))
+        goto out;
+    }
   /* Cancelled media calls release their inference slots immediately, but
    * keep their published descriptors until the peer replies or disconnects.
    * Bound those socket/descriptor lifetimes independently of inference. */
@@ -1599,6 +1628,14 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         goto out;
       request->background_slot = background;
     }
+  if (spoken)
+    {
+      speech = g_object_new (MODEL_TYPE_SESSION, NULL);
+      speech->use_case = g_strdup ("speech.synthesize");
+      if (!open_daemon_session (speech, request, session->parent_window, "", &error))
+        goto out;
+      spoken_text = g_string_new (NULL);
+    }
   if (!dex_await (dex_future_first (dex_ref (closed), dex_limiter_acquire (workers), NULL), &error))
     goto out;
   request->worker_slot = workers;
@@ -1640,8 +1677,25 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
     request->active_session = session;
   model_request_emit_signal (request, "ModelLoading",
     g_variant_new ("(oos)", model_request_get_handle (request), request->session_handle, "preparing model"));
-  model_stream_call (request, method, args, streaming, request->has_media || request->awaiting_unary_reply,
-                     closed, &results, &error);
+  gboolean generated = model_stream_call (request, speech ? "StreamResponse" : method, args, streaming,
+                                          request->has_media || request->awaiting_unary_reply,
+                                          closed, spoken_text, &results, &error);
+  if (speech && generated && !request->closed_seen)
+    {
+      g_autoptr(JsonObject) synthesis = json_object_new ();
+      g_autoptr(JsonObject) settings = json_object_new ();
+      g_autoptr(GVariant) unused = NULL;
+      json_object_set_string_member (settings, "voice_id", "");
+      json_object_set_string_member (settings, "language_hint", "");
+      json_object_set_string_member (settings, "execution_mode", json_object_get_string_member_with_default (
+        json_node_get_object (options), "execution_mode", "interactive"));
+      json_object_set_object_member (synthesis, "options", g_steal_pointer (&settings));
+      json_object_set_string_member (synthesis, "text", spoken_text->str);
+      json_object_set_string_member (synthesis, "session_id", speech->daemon_id);
+      json_object_set_int_member (synthesis, "request_number", ++speech->last_request_number);
+      request->active_session = speech;
+      model_stream_call (request, "StreamSynthesize", synthesis, TRUE, FALSE, closed, NULL, &unused, &error);
+    }
   request->awaiting_unary_reply = FALSE;
   request->active_session = NULL;
 

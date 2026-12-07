@@ -292,6 +292,45 @@
       <arg type="o" name="handle" direction="out"/>
     </method>
 
+    <!--
+        StreamSpokenResponse:
+        @session_handle: A language generation session
+        @input_json: A generation prompt in the same format as StreamResponse
+        @media_fds: Sealable memfds referenced by the prompt
+        @options: Generation options
+        @handle: The request handle
+
+        Since version 5. Generate text and read the complete answer aloud using
+        the assigned speech.synthesize profile and its default voice. Requires
+        SpokenLanguage1 access and separate speech synthesis permission.
+        TokenReceived completes the text stream before AudioReceived starts.
+        Only answer text is synthesized (at most 16 KiB of UTF-8).
+        Request::Response reports success or failure for the whole operation.
+    -->
+    <method name="StreamSpokenResponse">
+      <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
+      <arg type="o" name="session_handle" direction="in"/>
+      <arg type="s" name="input_json" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QList&lt;QDBusUnixFileDescriptor&gt;"/>
+      <arg type="ah" name="media_fds" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In3" value="QVariantMap"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="o" name="handle" direction="out"/>
+    </method>
+
+    <!-- AudioReceived: Headerless interleaved s16le PCM, empty in the final chunk. -->
+    <signal name="AudioReceived">
+      <arg type="o" name="request_handle"/>
+      <arg type="o" name="session_handle"/>
+      <arg type="ay" name="audio">
+        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
+      </arg>
+      <arg type="u" name="sample_rate"/>
+      <arg type="u" name="channels"/>
+      <arg type="s" name="sample_format"/>
+      <arg type="b" name="done"/>
+    </signal>
+
     <!-- ImageReceived: A self-contained image/svg+xml document in a sealed memfd. -->
     <signal name="ImageReceived">
       <arg type="o" name="handle"/>

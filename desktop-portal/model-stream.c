@@ -47,6 +47,7 @@ typedef struct {
   const char *session;
   gboolean include_reasoning;
   char *snapshot;
+  GString *spoken_text;
   GVariant *tools;
   GVariant *results;
   int64_t rate;
@@ -258,6 +259,12 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
     return invalid (error, "Generation completion out of sequence");
   if (g_str_equal (kind, "answer"))
     {
+      if (s->spoken_text)
+        {
+          if (strlen (text) > 16 * 1024 - s->spoken_text->len)
+            return invalid (error, "Spoken answer exceeds 16384 UTF-8 bytes");
+          g_string_append (s->spoken_text, text);
+        }
       if (g_str_equal (s->method, "StreamResponse"))
         emit_text (s, "TokenReceived", text, FALSE);
     }
@@ -680,11 +687,12 @@ prepare_annotation (Stream *stream, JsonObject *args, GError **error)
 
 gboolean
 model_stream_call (ModelRequest *request, const char *method, JsonObject *args, gboolean streaming,
-                   gboolean retain_until_reply, DexFuture *closed, GVariant **results, GError **error)
+                   gboolean retain_until_reply, DexFuture *closed, GString *spoken_text,
+                   GVariant **results, GError **error)
 {
   gboolean annotate = g_str_equal (method, "StreamAnnotate");
   g_autofree char *name = g_strconcat ("aileron.Inference.", annotate ? "StreamRespondGuided" : method, NULL);
-  Stream stream = { .request = request, .method = method,
+  Stream stream = { .request = request, .method = method, .spoken_text = spoken_text,
                     .handle = model_request_get_handle (request),
                     .session = model_request_get_session_handle (request) };
   if (annotate && !prepare_annotation (&stream, args, error))
