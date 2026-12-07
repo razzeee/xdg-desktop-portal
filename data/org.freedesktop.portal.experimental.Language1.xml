@@ -268,6 +268,39 @@
     </method>
 
     <!--
+        StreamAnnotate:
+        @session_handle: A language generation session
+        @input_json: A generation prompt referencing the screenshot as input_image at fd_index 0
+        @media_fds: Sealable memfds, with the PNG screenshot first
+        @options: Generation options
+        @handle: The request handle
+
+        Since version 4. Answer a question and highlight relevant regions of
+        the screenshot. Supply one PNG (at most 8 MiB and 33,554,432 pixels).
+        Text and audio parts use the same format and grants as StreamResponse.
+        On success ImageReceived carries the annotated screenshot and the final
+        TokenReceived carries the answer. Wait for Request::Response for completion.
+    -->
+    <method name="StreamAnnotate">
+      <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
+      <arg type="o" name="session_handle" direction="in"/>
+      <arg type="s" name="input_json" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QList&lt;QDBusUnixFileDescriptor&gt;"/>
+      <arg type="ah" name="media_fds" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In3" value="QVariantMap"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="o" name="handle" direction="out"/>
+    </method>
+
+    <!-- ImageReceived: A self-contained image/svg+xml document in a sealed memfd. -->
+    <signal name="ImageReceived">
+      <arg type="o" name="handle"/>
+      <arg type="o" name="session_handle"/>
+      <arg type="s" name="mime_type"/>
+      <arg type="h" name="image_fd"/>
+    </signal>
+
+    <!--
         StreamRespondGuided:
         @session_handle: A language generation session handle returned by CreateSession
         @prompt: Plain text prompt, content-part shorthand JSON, or role-message JSON to answer

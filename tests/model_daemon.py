@@ -25,6 +25,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
         self.session_count = 0
         self.session_apps = {}
         self.permissions = {}
+        self.annotation_regions = [{"ymin": 200, "xmin": 100, "ymax": 600, "xmax": 400}]
 
     def replies(self, method, params):
         if method == "GetUseCaseAvailability":
@@ -84,6 +85,15 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     },
                 }
             }
+        elif method == "StreamRespondGuided" and "regions" in json.loads(
+            params["options"].get("response_schema", "{}")
+        ).get("properties", {}):
+            snapshot = {
+                "answer": "Here is the highlighted control.",
+                "regions": self.annotation_regions,
+            }
+            yield {"event": {"kind": "snapshot", "snapshot_json": json.dumps(snapshot)}}
+            yield {"event": {"kind": "completed", "finish_reason": "stop"}}
         elif method.endswith("Guided"):
             yield {"event": {"kind": "answer", "text": "partial text"}}
             yield {

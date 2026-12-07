@@ -360,9 +360,11 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   if (session == NULL)
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
+  const char *method = g_dbus_method_invocation_get_method_name (invocation);
+  gboolean annotate = g_str_equal (method, "StreamAnnotate");
   if (!model_session_ensure_use_case (invocation,
                                       session,
-                                      "StreamResponse",
+                                      method,
                                       language_generation_use_cases))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
@@ -396,12 +398,21 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   json_object_set_member (args, "options", json_gvariant_serialize (options));
   model_request_set_media_paths (request, args, sealed_fds);
   json_object_set_string_member (args, "input_json", arg_input_json);
-  xdp_dbus_language1_complete_stream_response (
-    object,
-    invocation,
-    NULL,
-    model_request_get_handle (request));
-  model_request_run (request, session, "StreamResponse", args);
+  if (annotate)
+    {
+      xdp_dbus_language1_complete_stream_annotate (object, invocation, NULL, model_request_get_handle (request));
+      if (!sealed_fds->len)
+        {
+          g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                               "Annotation requires a PNG screenshot");
+          model_request_emit_error (request, error);
+          return G_DBUS_METHOD_INVOCATION_HANDLED;
+        }
+      model_request_set_annotation_source (request, g_ptr_array_index (sealed_fds, 0));
+    }
+  else
+    xdp_dbus_language1_complete_stream_response (object, invocation, NULL, model_request_get_handle (request));
+  model_request_run (request, session, method, args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -741,6 +752,7 @@ language_iface_init (XdpDbusLanguage1Iface *iface)
   iface->handle_measure_request = handle_language_measure_request;
   iface->handle_stream_response = handle_language_stream_response;
   iface->handle_stream_respond_guided = handle_language_stream_respond_guided;
+  iface->handle_stream_annotate = handle_language_stream_response;
   iface->handle_stream_submit_tool_results_guided = handle_language_stream_submit_tool_results_guided;
   iface->handle_stream_embed = handle_language_stream_embed;
   iface->handle_stream_classify = handle_language_stream_classify;
@@ -778,7 +790,7 @@ language_new (XdpContext *context)
   language->context = context;
   language->sessions = model_session_store_new ();
 
-  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 3);
+  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 4);
 
   return language;
 }

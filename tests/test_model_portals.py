@@ -3,6 +3,7 @@
 #
 # This file is formatted with Python Black
 
+import base64
 import fcntl
 import json
 import os
@@ -347,8 +348,9 @@ class TestModelPortals:
         ],
         indirect=True,
     )
-    def test_language_image_measurement_requires_vision_entitlement(
-        self, daemon, portals, dbus_con
+    @pytest.mark.parametrize("method", ["MeasureRequest", "StreamAnnotate"])
+    def test_language_image_requires_vision_entitlement(
+        self, daemon, portals, dbus_con, method
     ):
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
@@ -356,13 +358,19 @@ class TestModelPortals:
         fd = _new_memfd("not-authorized", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
-                "MeasureRequest",
+                method,
                 session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
-                guided=False,
-                fields=dbus.Array([], signature="(sssb)"),
-                tools=dbus.Array([], signature="(sss)"),
+                **(
+                    dict(
+                        guided=False,
+                        fields=dbus.Array([], signature="(sssb)"),
+                        tools=dbus.Array([], signature="(sss)"),
+                    )
+                    if method == "MeasureRequest"
+                    else {}
+                ),
                 options={},
             )
         finally:
@@ -372,6 +380,7 @@ class TestModelPortals:
         assert result.results["error_name"] == "org.freedesktop.portal.Error.NotAllowed"
         assert not daemon.calls["EnableImageInput"]
         assert not daemon.calls["MeasureRequest"]
+        assert not daemon.calls["StreamRespondGuided"]
         assert not daemon.media
 
     @pytest.mark.parametrize(
@@ -933,8 +942,9 @@ class TestModelPortals:
     @pytest.mark.parametrize(
         "required_templates", [{"access": {"results": {"allow": "false"}}}]
     )
+    @pytest.mark.parametrize("method", ["StreamResponse", "StreamAnnotate"])
     def test_language_image_denial_precedes_media_dispatch(
-        self, daemon, portals, dbus_con, xdp_app_info
+        self, daemon, portals, dbus_con, xdp_app_info, method
     ):
         daemon.prompt = True
         daemon.permissions[(xdp_app_info.app_id, "language.generate")] = True
@@ -944,7 +954,7 @@ class TestModelPortals:
         fd = _new_memfd("image", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
-                "StreamResponse",
+                method,
                 session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
@@ -956,6 +966,7 @@ class TestModelPortals:
         assert result.results["error_name"] == ACCESS_DENIED
         assert not daemon.media
         assert not daemon.calls["StreamResponse"]
+        assert not daemon.calls["StreamRespondGuided"]
         for use_case in ("vision.describe", "vision.ocr"):
             result = xdp.Request(dbus_con, xdp.get_portal_iface(dbus_con, VISION)).call(
                 "CreateSession",
@@ -971,6 +982,64 @@ class TestModelPortals:
         ] == [
             ("vision.image_to_text", False),
         ]
+
+    @pytest.mark.parametrize("valid_box", [True, False])
+    def test_annotated_reply(self, daemon, portals, dbus_con, valid_box):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+        )
+        fd = _new_memfd("screenshot", png)
+        if not valid_box:
+            daemon.annotation_regions[0]["xmax"] = 0
+        try:
+            request = xdp.Request(dbus_con, interface)
+            with _record_signals(
+                dbus_con, LANGUAGE, ("TokenReceived", "ImageReceived")
+            ) as signals:
+                response = request.call(
+                    "StreamAnnotate",
+                    session_handle=session.handle,
+                    input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
+                    media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                    options={},
+                )
+                assert response is not None
+                if not valid_box:
+                    assert response.response == 2
+                    assert not any(signals.values())
+                    return
+                assert response.response == 0, response
+                assert _payloads(signals["TokenReceived"], request, session) == [
+                    ("Here is the highlighted control.", True)
+                ]
+                [(mime, output)] = _payloads(signals["ImageReceived"], request, session)
+                assert mime == "image/svg+xml"
+                with os.fdopen(output.take(), "rb") as image:
+                    assert (
+                        fcntl.fcntl(image, fcntl.F_GET_SEALS) & REQUIRED_SEALS
+                        == REQUIRED_SEALS
+                    )
+                    svg = ET.parse(image).getroot()
+                ns = "{http://www.w3.org/2000/svg}"
+                href = svg.find(ns + "image").attrib[
+                    "{http://www.w3.org/1999/xlink}href"
+                ]
+                assert href == "data:image/png;base64," + base64.b64encode(png).decode()
+                rect = svg.find(ns + "rect").attrib
+                assert [rect[k] for k in ("x", "y", "width", "height")] == [
+                    "100",
+                    "200",
+                    "300",
+                    "400",
+                ]
+            assert len(daemon.calls["EnableImageInput"]) == 1
+            assert len(daemon.calls["StreamRespondGuided"]) == 1
+        finally:
+            os.close(fd)
+            _close_session(session)
 
     def test_mixed_media_checks_audio_after_image_consent(
         self, daemon, portals, dbus_con, xdp_app_info
@@ -1384,7 +1453,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal, version in ((LANGUAGE, 3), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
+        for portal, version in ((LANGUAGE, 4), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
             xdp.check_version(dbus_con, portal, version)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)

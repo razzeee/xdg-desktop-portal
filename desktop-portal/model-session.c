@@ -58,6 +58,7 @@ struct _ModelRequest
   DexLimiter *worker_slot;
   DexLimiter *background_slot;
   gboolean has_media;
+  XdpSealedFd *annotation_source;
   gboolean awaiting_unary_reply;
   gboolean closed_seen;
   gboolean request_closed_seen;
@@ -885,6 +886,7 @@ model_request_free (ModelRequest *request)
   g_clear_object (&request->session);
   g_clear_object (&request->app_info);
   g_clear_object (&request->portal);
+  g_clear_object (&request->annotation_source);
   g_clear_pointer (&request->session_handle, g_free);
   g_free (request);
 }
@@ -906,6 +908,42 @@ model_request_is_exported (ModelRequest *request)
 {
   return g_dbus_interface_skeleton_get_connection (
            G_DBUS_INTERFACE_SKELETON (request->request)) != NULL;
+}
+
+void
+model_request_set_annotation_source (ModelRequest *request, XdpSealedFd *source)
+{
+  g_set_object (&request->annotation_source, source);
+}
+
+XdpSealedFd *
+model_request_get_annotation_source (ModelRequest *request)
+{
+  return request->annotation_source;
+}
+
+gboolean
+model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **error)
+{
+  g_autoptr(GUnixFDList) fds = g_unix_fd_list_new ();
+  g_autoptr(GDBusMessage) message = NULL;
+  GDBusConnection *connection = g_dbus_interface_skeleton_get_connection (request->portal);
+  if (!connection || request->closed_seen || !model_request_is_exported (request))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Request closed");
+      return FALSE;
+    }
+  int index = g_unix_fd_list_append (fds, xdp_sealed_fd_get_fd (image), error);
+  if (index < 0)
+    return FALSE;
+  message = g_dbus_message_new_signal (DESKTOP_DBUS_PATH,
+                                       g_dbus_interface_skeleton_get_info (request->portal)->name,
+                                       "ImageReceived");
+  g_dbus_message_set_destination (message, xdp_app_info_get_sender (request->app_info));
+  g_dbus_message_set_body (message, g_variant_new ("(oosh)", model_request_get_handle (request),
+                                                   request->session_handle, "image/svg+xml", index));
+  g_dbus_message_set_unix_fd_list (message, fds);
+  return g_dbus_connection_send_message (connection, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, error);
 }
 
 void
@@ -1365,10 +1403,11 @@ enable_media_input (ModelRequest *request, ModelSession *session, JsonObject *ge
 enum {
   PROMPT_IMAGE = 1 << 0,
   PROMPT_AUDIO = 1 << 1,
+  OTHER_ANNOTATION_IMAGE = 1 << 2,
 };
 
 static unsigned
-classify_part (JsonNode *node)
+classify_part (JsonNode *node, gboolean annotating)
 {
   const char *type;
 
@@ -1376,14 +1415,21 @@ classify_part (JsonNode *node)
     return 0;
   type = json_object_get_string_member_with_default (json_node_get_object (node), "type", "");
   if (g_str_equal (type, "input_image"))
-    return PROMPT_IMAGE;
+    {
+      JsonObject *part = json_node_get_object (node);
+      if (annotating &&
+          (json_object_get_int_member_with_default (part, "fd_index", -1) != 0 ||
+           !g_str_equal (json_object_get_string_member_with_default (part, "mime_type", ""), "image/png")))
+        return OTHER_ANNOTATION_IMAGE;
+      return PROMPT_IMAGE;
+    }
   if (g_str_equal (type, "input_audio"))
     return PROMPT_AUDIO;
   return 0;
 }
 
 static unsigned
-classify_prompt_media (JsonObject *args, GError **error)
+classify_prompt_media (JsonObject *args, gboolean annotating, GError **error)
 {
   g_autoptr(JsonParser) parser = NULL;
   JsonNode *root;
@@ -1417,11 +1463,17 @@ classify_prompt_media (JsonObject *args, GError **error)
 
               parts = json_node_get_array (content);
               for (size_t j = 0; j < json_array_get_length (parts); j++)
-                kinds |= classify_part (json_array_get_element (parts, j));
+                kinds |= classify_part (json_array_get_element (parts, j), annotating);
             }
           else
-            kinds |= classify_part (item);
+            kinds |= classify_part (item, annotating);
         }
+    }
+  if (annotating && (!(kinds & PROMPT_IMAGE) || (kinds & OTHER_ANNOTATION_IMAGE)))
+    {
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                           "Annotation requires a single PNG screenshot at descriptor zero");
+      return 0;
     }
   if (kinds == 0)
     g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR,
@@ -1490,7 +1542,7 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
       unsigned *pool = &media_calls;
       if (json_object_has_member (args, "media_paths") && !g_str_equal (method, "StreamTranscribeClips"))
         {
-          prompt_media = classify_prompt_media (args, &error);
+          prompt_media = classify_prompt_media (args, request->annotation_source != NULL, &error);
           if (!prompt_media)
             goto out;
           if (prompt_media & ~session->enabled_prompt_media)

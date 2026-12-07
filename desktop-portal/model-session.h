@@ -97,6 +97,9 @@ void model_request_emit_signal (ModelRequest *request,
                                 GVariant     *parameters);
 
 gboolean model_request_flush (ModelRequest *request, GError **error);
+void model_request_set_annotation_source (ModelRequest *request, XdpSealedFd *source);
+XdpSealedFd *model_request_get_annotation_source (ModelRequest *request);
+gboolean model_request_emit_image (ModelRequest *request, XdpSealedFd *image, GError **error);
 
 GVariant *model_generation_options_from_vardict (GVariant *options,
                                                  gboolean guided,
