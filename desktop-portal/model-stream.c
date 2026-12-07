@@ -208,8 +208,13 @@ annotation_reply (Stream *s, GError **error)
   if (!s->snapshot)
     return invalid (error, "Missing annotation snapshot");
   parser = json_parser_new ();
-  if (!json_parser_load_from_data (parser, s->snapshot, -1, error))
-    return FALSE;
+  if (!json_parser_load_from_data (parser, s->snapshot, -1, &cause))
+    {
+      g_debug ("Invalid annotation snapshot: %s", cause->message);
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED,
+                           "Invalid annotation snapshot");
+      return false;
+    }
   root = json_parser_get_root (parser);
   if (!root || !JSON_NODE_HOLDS_OBJECT (root))
     return invalid (error, "Invalid annotation snapshot");

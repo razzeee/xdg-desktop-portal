@@ -727,11 +727,9 @@ static void
 set_invalid_fd_error (GError  **error,
                       GError   *cause)
 {
-  g_set_error (error,
-               XDG_DESKTOP_PORTAL_ERROR,
-               XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
-               "Invalid file descriptor: %s",
-               cause->message);
+  g_debug ("Invalid file descriptor: %s", cause->message);
+  g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR,
+                       XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT, "Invalid file descriptor");
 }
 
 XdpSealedFd *

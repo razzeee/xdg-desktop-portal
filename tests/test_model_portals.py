@@ -247,7 +247,7 @@ def _assert_media(daemon, contents):
 @contextmanager
 def _expect_dbus_error(name):
     with pytest.raises(dbus.exceptions.DBusException) as excinfo:
-        yield
+        yield excinfo
     assert excinfo.value.get_dbus_name() == name
 
 
@@ -1159,7 +1159,7 @@ class TestModelPortals:
             _close_session(session)
 
     @pytest.mark.parametrize(
-        "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels"]
+        "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels", "invalid_snapshot"]
     )
     def test_annotated_reply(self, daemon, portals, dbus_con, case):
         interface, session, _, _ = _create_session(
@@ -1188,6 +1188,16 @@ class TestModelPortals:
         ]
         if case == "box":
             daemon.annotation_regions[0]["xmax"] = 0
+        if case == "invalid_snapshot":
+            replies = daemon.replies
+
+            def malformed_snapshot(method, params):
+                for reply in replies(method, params):
+                    if "snapshot_json" in reply.get("event", {}):
+                        reply["event"]["snapshot_json"] = "{"
+                    yield reply
+
+            daemon.replies = malformed_snapshot
         try:
             request = xdp.Request(dbus_con, interface)
             with _record_signals(
@@ -1201,12 +1211,14 @@ class TestModelPortals:
                     options={},
                 )
                 assert response is not None
-                if case in ("box", "too_large", "truncated_png", "corrupt_pixels"):
+                if case in ("box", "too_large", "truncated_png", "corrupt_pixels", "invalid_snapshot"):
                     assert response.response == 2
                     assert not any(signals.values())
                     if case == "corrupt_pixels":
                         assert response.results["error"] == "Could not decode screenshot"
-                    if case != "box":
+                    if case == "invalid_snapshot":
+                        assert response.results["error"] == "Invalid annotation snapshot"
+                    if case not in ("box", "invalid_snapshot"):
                         assert not daemon.calls["StreamResponse"]
                     return
                 assert response.response == 0, response
@@ -2436,7 +2448,7 @@ class TestModelPortals:
         path.write_bytes(b"image")
         fd = os.open(path, os.O_RDONLY)
         try:
-            with _expect_dbus_error(INVALID_ARGUMENT):
+            with _expect_dbus_error(INVALID_ARGUMENT) as error:
                 xdp.Request(dbus_con, interface).call(
                     "StreamDescribe",
                     session_handle=session.handle,
@@ -2444,6 +2456,7 @@ class TestModelPortals:
                     instructions="",
                     options={},
                 )
+            assert error.value.get_dbus_message() == "Invalid file descriptor"
         finally:
             os.close(fd)
 
