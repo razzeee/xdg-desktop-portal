@@ -242,6 +242,9 @@
         with optional timing. When available, ``start_ms`` and ``end_ms``
         are both signed 64-bit millisecond offsets from the start of this
         clip. Neither key is present when timing is unavailable.
+        The optional boolean ``speaker_turn_next`` reports whether the runtime
+        detected a change of speaker after this segment. An absent key means
+        the runtime did not report turn detection. It does not identify a speaker.
     -->
     <signal name="TranscriptSegmentReceived">
       <arg type="o" name="request_handle"/>

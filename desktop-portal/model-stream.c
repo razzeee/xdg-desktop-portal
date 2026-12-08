@@ -337,7 +337,15 @@ emit_transcript_segment (Stream *s, JsonObject *reply, unsigned int index,
                          const char *text, gboolean clip_done, GError **error)
 {
   JsonNode *timing = json_object_get_member (reply, "timing");
+  JsonNode *turn = json_object_get_member (reply, "speaker_turn_next");
   g_auto(GVariantDict) details = G_VARIANT_DICT_INIT (NULL);
+
+  if (turn && !JSON_NODE_HOLDS_NULL (turn))
+    {
+      if (json_node_get_value_type (turn) != G_TYPE_BOOLEAN)
+        return invalid (error, "Invalid speaker turn flag");
+      g_variant_dict_insert (&details, "speaker_turn_next", "b", json_node_get_boolean (turn));
+    }
 
   if (timing && !JSON_NODE_HOLDS_NULL (timing))
     {
