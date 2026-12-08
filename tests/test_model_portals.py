@@ -1081,6 +1081,36 @@ class TestModelPortals:
             os.close(fd)
             _close_session(session)
 
+    @pytest.mark.parametrize("start,end", [(999, 1500), (1000, 1501)])
+    def test_speaker_span_outside_segment(self, daemon, portals, dbus_con, start, end):
+        interface, session, _, _ = _create_session(
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
+        )
+        replies = daemon.replies
+
+        def invalid_span(method, params):
+            if method == "StreamTranscribe":
+                yield {
+                    "token": "hello",
+                    "timing": {"start_ms": 1000, "end_ms": 1500},
+                    "speaker_spans": [{"speaker_id": 0, "start_ms": start, "end_ms": end}],
+                }
+            else:
+                yield from replies(method, params)
+
+        daemon.replies = invalid_span
+        fd = _new_memfd("clip", bytes(64))
+        try:
+            response = xdp.Request(dbus_con, interface).call(
+                "StreamTranscribe", session_handle=session.handle,
+                audio_fd=dbus.types.UnixFd(fd), options={},
+            )
+            assert response is not None
+            assert response.response == 2
+        finally:
+            os.close(fd)
+            _close_session(session)
+
     def test_independent_clip_results(self, daemon, portals, dbus_con):
         interface, session, _, _ = _create_session(
             dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"

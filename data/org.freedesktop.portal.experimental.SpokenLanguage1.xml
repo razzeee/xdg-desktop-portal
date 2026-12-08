@@ -248,8 +248,9 @@
         ``speaker_spans`` is an optional array of ``(xxx)`` tuples containing
         speaker ID, start and end in milliseconds from the start of this clip.
         Each interval is clipped to the text segment. Intervals can overlap.
-        An empty array means no speaker was assigned. IDs recur within a clip
-        and have no meaning in other clips or requests.
+        An empty array means the runtime assigned no speaker to this text.
+        An absent key means the runtime supplied no speaker attribution.
+        IDs recur within a clip and have no meaning in other clips or requests.
     -->
     <signal name="TranscriptSegmentReceived">
       <arg type="o" name="request_handle"/>

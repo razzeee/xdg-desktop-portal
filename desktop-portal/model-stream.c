@@ -341,22 +341,8 @@ emit_transcript_segment (Stream *s, JsonObject *reply, unsigned int index,
   JsonNode *turn = json_object_get_member (reply, "speaker_turn_next");
   JsonNode *spans = json_object_get_member (reply, "speaker_spans");
   g_auto(GVariantDict) details = G_VARIANT_DICT_INIT (NULL);
-
-  if (spans && !JSON_NODE_HOLDS_NULL (spans))
-    {
-      g_autoptr(GVariant) value = records (spans, "a(xxx)",
-                                           (const char *[]) {"speaker_id", "start_ms", "end_ms", NULL},
-                                           error);
-      if (!value)
-        return FALSE;
-      GVariantIter iter;
-      int64_t speaker, start, end;
-      g_variant_iter_init (&iter, value);
-      while (g_variant_iter_next (&iter, "(xxx)", &speaker, &start, &end))
-        if (speaker < 0 || start < 0 || end <= start)
-          return invalid (error, "Invalid speaker activity interval");
-      g_variant_dict_insert_value (&details, "speaker_spans", value);
-    }
+  int64_t segment_start = 0;
+  int64_t segment_end = INT64_MAX;
 
   if (turn && !JSON_NODE_HOLDS_NULL (turn))
     {
@@ -376,8 +362,27 @@ emit_transcript_segment (Stream *s, JsonObject *reply, unsigned int index,
           json_node_get_value_type (end) != G_TYPE_INT64 ||
           json_node_get_int (start) < 0 || json_node_get_int (end) < json_node_get_int (start))
         return invalid (error, "Invalid transcript time range");
-      g_variant_dict_insert (&details, "start_ms", "x", json_node_get_int (start));
-      g_variant_dict_insert (&details, "end_ms", "x", json_node_get_int (end));
+      segment_start = json_node_get_int (start);
+      segment_end = json_node_get_int (end);
+      g_variant_dict_insert (&details, "start_ms", "x", segment_start);
+      g_variant_dict_insert (&details, "end_ms", "x", segment_end);
+    }
+
+  if (spans && !JSON_NODE_HOLDS_NULL (spans))
+    {
+      g_autoptr(GVariant) value = NULL;
+      GVariantIter iter;
+      int64_t speaker, start, end;
+
+      value = records (spans, "a(xxx)",
+                       (const char *[]) {"speaker_id", "start_ms", "end_ms", NULL}, error);
+      if (!value)
+        return FALSE;
+      g_variant_iter_init (&iter, value);
+      while (g_variant_iter_next (&iter, "(xxx)", &speaker, &start, &end))
+        if (speaker < 0 || start < segment_start || end > segment_end || end <= start)
+          return invalid (error, "Invalid speaker activity interval");
+      g_variant_dict_insert_value (&details, "speaker_spans", value);
     }
 
   model_request_emit_signal (s->request, "TranscriptSegmentReceived",
