@@ -229,6 +229,31 @@
     </signal>
 
     <!--
+        TranscriptSegmentReceived:
+        @request_handle: Request that produced this event
+        @session_handle: SpokenLanguage session used by the request
+        @clip_index: Input clip index, zero for StreamTranscribe
+        @text: Next transcript or translation segment
+        @clip_done: Whether this is the last event for this clip
+        @details: Optional segment metadata
+
+        Available since version 3. Subscribe to this signal instead of
+        TranscriptionReceived or ClipTranscriptionReceived for the same text
+        with optional timing. When available, ``start_ms`` and ``end_ms``
+        are both signed 64-bit millisecond offsets from the start of this
+        clip. Neither key is present when timing is unavailable.
+    -->
+    <signal name="TranscriptSegmentReceived">
+      <arg type="o" name="request_handle"/>
+      <arg type="o" name="session_handle"/>
+      <arg type="u" name="clip_index"/>
+      <arg type="s" name="text"/>
+      <arg type="b" name="clip_done"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out5" value="QVariantMap"/>
+      <arg type="a{sv}" name="details"/>
+    </signal>
+
+    <!--
         AudioReceived:
         @request_handle: Request that produced this event
         @session_handle: SpokenLanguage session used by the request

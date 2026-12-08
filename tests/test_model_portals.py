@@ -1091,7 +1091,7 @@ class TestModelPortals:
             with _record_signals(
                 dbus_con,
                 SPOKEN_LANGUAGE,
-                ["ClipTranscriptionReceived", "TranscriptionReceived"],
+                ["ClipTranscriptionReceived", "TranscriptionReceived", "TranscriptSegmentReceived"],
             ) as events:
                 response = request.call(
                     "StreamTranscribeClips",
@@ -1106,6 +1106,11 @@ class TestModelPortals:
                 assert _payloads(
                     events["ClipTranscriptionReceived"], request, session
                 ) == [(0, "hello", False), (0, " world", True), (1, "", True)]
+                assert _payloads(events["TranscriptSegmentReceived"], request, session) == [
+                    (0, "hello", False, {"start_ms": 0, "end_ms": 320}),
+                    (0, " world", True, {}),
+                    (1, "", True, {}),
+                ]
                 assert not events["TranscriptionReceived"]
             assert not daemon.calls["EnableImageInput"]
             assert not daemon.calls["EnableAudioInput"]
@@ -1384,7 +1389,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal, version in ((LANGUAGE, 3), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
+        for portal, version in ((LANGUAGE, 3), (SPOKEN_LANGUAGE, 3), (VISION, 1)):
             xdp.check_version(dbus_con, portal, version)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
@@ -1893,7 +1898,7 @@ class TestModelPortals:
         with _record_signals(
             dbus_con,
             SPOKEN_LANGUAGE,
-            ("ModelLoading", "TranscriptionReceived"),
+            ("ModelLoading", "TranscriptionReceived", "TranscriptSegmentReceived"),
         ) as signals:
             fd = _new_memfd("speech-audio", audio)
             try:
@@ -1923,6 +1928,10 @@ class TestModelPortals:
         assert _payloads(signals["TranscriptionReceived"], request, session) == [
             ("hello", False),
             ("", True),
+        ]
+        assert _payloads(signals["TranscriptSegmentReceived"], request, session) == [
+            (0, "hello", False, {}),
+            (0, "", True, {}),
         ]
         _close_session(session)
 

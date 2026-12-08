@@ -333,6 +333,34 @@ measurement_reply (Stream *stream, JsonObject *reply, GError **error)
 }
 
 static gboolean
+emit_transcript_segment (Stream *s, JsonObject *reply, unsigned int index,
+                         const char *text, gboolean clip_done, GError **error)
+{
+  JsonNode *timing = json_object_get_member (reply, "timing");
+  g_auto(GVariantDict) details = G_VARIANT_DICT_INIT (NULL);
+
+  if (timing && !JSON_NODE_HOLDS_NULL (timing))
+    {
+      if (!JSON_NODE_HOLDS_OBJECT (timing))
+        return invalid (error, "Invalid transcript timing");
+      JsonObject *range = json_node_get_object (timing);
+      JsonNode *start = json_object_get_member (range, "start_ms");
+      JsonNode *end = json_object_get_member (range, "end_ms");
+      if (!start || !end || json_node_get_value_type (start) != G_TYPE_INT64 ||
+          json_node_get_value_type (end) != G_TYPE_INT64 ||
+          json_node_get_int (start) < 0 || json_node_get_int (end) < json_node_get_int (start))
+        return invalid (error, "Invalid transcript time range");
+      g_variant_dict_insert (&details, "start_ms", "x", json_node_get_int (start));
+      g_variant_dict_insert (&details, "end_ms", "x", json_node_get_int (end));
+    }
+
+  model_request_emit_signal (s->request, "TranscriptSegmentReceived",
+                             g_variant_new ("(oousb@a{sv})", s->handle, s->session, index,
+                                            text, clip_done, g_variant_dict_end (&details)));
+  return TRUE;
+}
+
+static gboolean
 on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
 {
   Stream *s = data;
@@ -406,6 +434,8 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
       clip_done = json_node_get_boolean (done);
       if (final != (clip_done && s->next_clip + 1 == s->clip_count))
         return invalid (error, "Unexpected end of clip transcription");
+      if (!emit_transcript_segment (s, reply, s->next_clip, text, clip_done, error))
+        return FALSE;
       model_request_emit_signal (s->request, "ClipTranscriptionReceived",
                                  g_variant_new ("(oousb)", s->handle, s->session, s->next_clip, text, clip_done));
       if (clip_done)
@@ -418,6 +448,9 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
       const char *token = json_object_get_string_member_with_default (reply, "token", NULL);
       if (!token)
         return invalid (error, "Missing text token");
+      if (g_str_equal (s->method, "StreamTranscribe") &&
+          !emit_transcript_segment (s, reply, 0, token, final, error))
+        return FALSE;
       emit_text (s, g_str_equal (s->method, "StreamTranscribe") ? "TranscriptionReceived" :
                  "VisionTextReceived", token, final);
       return TRUE;

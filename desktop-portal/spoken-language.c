@@ -472,7 +472,7 @@ spoken_language_new (XdpContext *context)
   spoken_language->context = context;
   spoken_language->sessions = model_session_store_new ();
 
-  xdp_dbus_spoken_language1_set_version (XDP_DBUS_SPOKEN_LANGUAGE1 (spoken_language), 2);
+  xdp_dbus_spoken_language1_set_version (XDP_DBUS_SPOKEN_LANGUAGE1 (spoken_language), 3);
 
   return spoken_language;
 }
