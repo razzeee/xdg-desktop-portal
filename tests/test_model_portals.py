@@ -1107,7 +1107,8 @@ class TestModelPortals:
                     events["ClipTranscriptionReceived"], request, session
                 ) == [(0, "hello", False), (0, " world", True), (1, "", True)]
                 assert _payloads(events["TranscriptSegmentReceived"], request, session) == [
-                    (0, "hello", False, {"start_ms": 0, "end_ms": 320, "speaker_turn_next": True}),
+                    (0, "hello", False, {"start_ms": 0, "end_ms": 320, "speaker_turn_next": True,
+                                         "speaker_spans": [(0, 0, 320), (1, 210, 320)]}),
                     (0, " world", True, {"speaker_turn_next": False}),
                     (1, "", True, {}),
                 ]

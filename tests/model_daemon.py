@@ -111,6 +111,10 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
             yield {
                 "clip_index": 0, "token": "hello", "clip_done": False,
                 "timing": {"start_ms": 0, "end_ms": 320}, "speaker_turn_next": True,
+                "speaker_spans": [
+                    {"start_ms": 0, "end_ms": 320, "speaker_id": 0},
+                    {"start_ms": 210, "end_ms": 320, "speaker_id": 1},
+                ],
             }
             yield {"clip_index": 0, "token": " world", "clip_done": True, "speaker_turn_next": False}
             yield {"clip_index": 1, "token": "", "clip_done": True}

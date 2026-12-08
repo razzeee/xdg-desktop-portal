@@ -245,6 +245,11 @@
         The optional boolean ``speaker_turn_next`` reports whether the runtime
         detected a change of speaker after this segment. An absent key means
         the runtime did not report turn detection. It does not identify a speaker.
+        ``speaker_spans`` is an optional array of ``(xxx)`` tuples containing
+        speaker ID, start and end in milliseconds from the start of this clip.
+        Each interval is clipped to the text segment. Intervals can overlap.
+        An empty array means no speaker was assigned. IDs recur within a clip
+        and have no meaning in other clips or requests.
     -->
     <signal name="TranscriptSegmentReceived">
       <arg type="o" name="request_handle"/>

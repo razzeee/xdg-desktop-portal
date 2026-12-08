@@ -90,6 +90,7 @@ matches_type (JsonNode *node, const GVariantType *type)
     case 'd': return actual == G_TYPE_DOUBLE || actual == G_TYPE_INT64;
     case 'b': return actual == G_TYPE_BOOLEAN;
     case 's': return actual == G_TYPE_STRING;
+    case 'x': return actual == G_TYPE_INT64;
     case 'i': return actual == G_TYPE_INT64 &&
                      json_node_get_int (node) >= G_MININT32 && json_node_get_int (node) <= G_MAXINT32;
     default: return FALSE;
@@ -338,7 +339,24 @@ emit_transcript_segment (Stream *s, JsonObject *reply, unsigned int index,
 {
   JsonNode *timing = json_object_get_member (reply, "timing");
   JsonNode *turn = json_object_get_member (reply, "speaker_turn_next");
+  JsonNode *spans = json_object_get_member (reply, "speaker_spans");
   g_auto(GVariantDict) details = G_VARIANT_DICT_INIT (NULL);
+
+  if (spans && !JSON_NODE_HOLDS_NULL (spans))
+    {
+      g_autoptr(GVariant) value = records (spans, "a(xxx)",
+                                           (const char *[]) {"speaker_id", "start_ms", "end_ms", NULL},
+                                           error);
+      if (!value)
+        return FALSE;
+      GVariantIter iter;
+      int64_t speaker, start, end;
+      g_variant_iter_init (&iter, value);
+      while (g_variant_iter_next (&iter, "(xxx)", &speaker, &start, &end))
+        if (speaker < 0 || start < 0 || end <= start)
+          return invalid (error, "Invalid speaker activity interval");
+      g_variant_dict_insert_value (&details, "speaker_spans", value);
+    }
 
   if (turn && !JSON_NODE_HOLDS_NULL (turn))
     {
