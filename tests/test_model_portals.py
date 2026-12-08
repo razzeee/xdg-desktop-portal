@@ -354,7 +354,7 @@ class TestModelPortals:
         ],
         indirect=True,
     )
-    @pytest.mark.parametrize("method", ["MeasureRequest", "StreamAnnotate"])
+    @pytest.mark.parametrize("method", ["MeasureRequest", "StreamResponse"])
     def test_language_image_requires_vision_entitlement(
         self, daemon, portals, dbus_con, method
     ):
@@ -377,7 +377,7 @@ class TestModelPortals:
                     if method == "MeasureRequest"
                     else {}
                 ),
-                options={},
+                options={"annotate": True} if method == "StreamResponse" else {},
             )
         finally:
             os.close(fd)
@@ -948,9 +948,9 @@ class TestModelPortals:
     @pytest.mark.parametrize(
         "required_templates", [{"access": {"results": {"allow": "false"}}}]
     )
-    @pytest.mark.parametrize("method", ["StreamResponse", "StreamAnnotate"])
+    @pytest.mark.parametrize("annotate", [False, True])
     def test_language_image_denial_precedes_media_dispatch(
-        self, daemon, portals, dbus_con, xdp_app_info, method
+        self, daemon, portals, dbus_con, xdp_app_info, annotate
     ):
         daemon.prompt = True
         daemon.permissions[(xdp_app_info.app_id, "language.generate")] = True
@@ -960,11 +960,11 @@ class TestModelPortals:
         fd = _new_memfd("image", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
-                method,
+                "StreamResponse",
                 session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
-                options={},
+                options={"annotate": annotate},
             )
         finally:
             os.close(fd)
@@ -988,114 +988,20 @@ class TestModelPortals:
             ("vision.image_to_text", False),
         ]
 
-    @pytest.mark.parametrize("allow_speech", [False, True])
-    def test_spoken_reply(self, daemon, portals, dbus_con, xdp_app_info, allow_speech):
-        interface, session, _, _ = _create_session(
-            dbus_con, LANGUAGE, "language.analyze"
-        )
-        daemon.prompt = True
-        daemon.permissions[(xdp_app_info.app_id, "speech.synthesize")] = allow_speech
-        request = xdp.Request(dbus_con, interface)
-        with _record_signals(
-            dbus_con, LANGUAGE, ("TokenReceived", "AudioReceived")
-        ) as signals:
-            response = request.call(
-                "StreamSpokenResponse",
-                session_handle=session.handle,
-                input_json="[]",
-                media_fds=dbus.Array([], signature="h"),
-                options={},
-            )
-        assert response is not None
-        if allow_speech:
-            assert response.response == 0
-            assert _payloads(signals["TokenReceived"], request, session) == [
-                ("Hello", False),
-                (" world", False),
-                ("", True),
-            ]
-            assert _payloads(signals["AudioReceived"], request, session) == [
-                (b"\x01\x00\x02\x00", 24000, 1, "s16le", False),
-                (b"\x03\x00\x04\x00", 24000, 1, "s16le", False),
-                (b"", 24000, 1, "s16le", True),
-            ]
-            [speech] = daemon.calls["StreamSynthesize"]
-            assert speech["text"] == "Hello world"
-            assert (
-                speech["session_id"] != daemon.calls["StreamResponse"][0]["session_id"]
-            )
-            xdp.wait_for(
-                lambda: {"session_id": speech["session_id"]}
-                in daemon.calls["EndSession"]
-            )
-        else:
-            assert response.results["error_name"] == ACCESS_DENIED
-            assert not any(signals.values())
-            assert not daemon.calls["StreamResponse"]
-            assert not daemon.calls["StreamSynthesize"]
-        _close_session(session)
-
-    @pytest.mark.parametrize(
-        "xdp_app_info",
-        [
-            xdp.AppInfoFlatpak(
-                entitlements_version=1,
-                entitlements=[f"org.freedesktop.portal.{LANGUAGE}"],
-            )
-        ],
-        indirect=True,
-    )
-    def test_spoken_reply_requires_speech_entitlement(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, LANGUAGE, "language.analyze"
-        )
-        response = xdp.Request(dbus_con, interface).call(
-            "StreamSpokenResponse",
-            session_handle=session.handle,
-            input_json="[]",
-            media_fds=dbus.Array([], signature="h"),
-            options={},
-        )
-        assert (
-            response is not None
-            and response.results["error_name"]
-            == "org.freedesktop.portal.Error.NotAllowed"
-        )
-        assert len(daemon.calls["CreateSession"]) == 1
-        assert not daemon.calls["StreamResponse"]
-        _close_session(session)
-
-    @pytest.mark.parametrize("phase", ["StreamResponse", "StreamSynthesize"])
-    def test_cancel_spoken_reply(self, daemon, portals, dbus_con, phase):
-        interface, session, _, _ = _create_session(
-            dbus_con, LANGUAGE, "language.analyze"
-        )
-        request = xdp.Request(dbus_con, interface)
-        params = dict(
-            session_handle=session.handle,
-            input_json="[]",
-            media_fds=dbus.Array([], signature="h"),
-        )
-        daemon.stall = phase
-        with _record_signals(dbus_con, LANGUAGE, ("AudioReceived",)) as signals:
-            with _close_when(request, lambda: bool(daemon.calls[phase])):
-                assert (
-                    request.call("StreamSpokenResponse", **params, options={}) is None
+    def test_annotation_requires_boolean_option(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+        try:
+            with _expect_dbus_error(INVALID_ARGUMENT):
+                xdp.Request(dbus_con, interface).call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json="[]",
+                    media_fds=dbus.Array([], signature="h"),
+                    options={"annotate": "true"},
                 )
-            active = daemon.calls[phase][0]
-            xdp.wait_for(
-                lambda: {
-                    "session_id": active["session_id"],
-                    "request_number": active["request_number"],
-                }
-                in daemon.calls["CancelRequest"]
-            )
-            daemon.release.set()
-            next_request = xdp.Request(dbus_con, interface)
-            reply = next_request.call("StreamSpokenResponse", **params, options={})
-            assert reply is not None and reply.response == 0
-            assert _payloads(signals["AudioReceived"], next_request, session)[-1][-1]
-        _close_session(session)
+            assert not daemon.calls["StreamResponse"]
+        finally:
+            _close_session(session)
 
     def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdg_desktop_portal, xdp_bin_path):
         interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
@@ -1140,11 +1046,11 @@ class TestModelPortals:
 
         def annotate(request):
             return request.call(
-                "StreamAnnotate",
+                "StreamResponse",
                 session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
-                options={},
+                options={"annotate": True},
             )
 
         try:
@@ -1165,7 +1071,7 @@ class TestModelPortals:
             _close_session(session)
 
     @pytest.mark.parametrize(
-        "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels", "invalid_snapshot"]
+        "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels", "invalid_snapshot", "disabled"]
     )
     def test_annotated_reply(self, daemon, portals, dbus_con, case):
         interface, session, _, _ = _create_session(
@@ -1210,13 +1116,18 @@ class TestModelPortals:
                 dbus_con, LANGUAGE, ("TokenReceived", "ImageReceived")
             ) as signals:
                 response = request.call(
-                    "StreamAnnotate",
+                    "StreamResponse",
                     session_handle=session.handle,
                     input_json=json.dumps(parts),
                     media_fds=dbus.Array([dbus.types.UnixFd(fd), dbus.types.UnixFd(audio_fd)], signature="h"),
-                    options={},
+                    options={"annotate": case != "disabled"},
                 )
                 assert response is not None
+                if case == "disabled":
+                    assert response.response == 0, response
+                    assert signals["TokenReceived"] and not signals["ImageReceived"]
+                    assert "response_schema" not in daemon.calls["StreamResponse"][0]["options"]
+                    return
                 if case in ("box", "too_large", "truncated_png", "corrupt_pixels", "invalid_snapshot"):
                     assert response.response == 2
                     assert not any(signals.values())

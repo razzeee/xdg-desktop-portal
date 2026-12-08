@@ -4,12 +4,11 @@
 
 #include "config.h"
 
-#include <stdbool.h>
+#include "language.h"
 
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 
-#include "language.h"
 #include "model-session.h"
 #include "model-stream.h"
 #include "xdp-app-info.h"
@@ -352,6 +351,7 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GVariant) options = NULL;
+  g_autoptr(GVariant) annotate = NULL;
   g_autoptr(GPtrArray) sealed_fds = NULL;
   g_autoptr(GError) error = NULL;
 
@@ -361,14 +361,20 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   if (session == NULL)
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
-  const char *method = g_dbus_method_invocation_get_method_name (invocation);
-  bool annotate = g_str_equal (method, "StreamAnnotate");
   if (!model_session_ensure_use_case (invocation,
                                       session,
-                                      method,
+                                      "StreamResponse",
                                       language_generation_use_cases))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
+  annotate = g_variant_lookup_value (arg_options, "annotate", NULL);
+  if (annotate && !g_variant_is_of_type (annotate, G_VARIANT_TYPE_BOOLEAN))
+    {
+      g_dbus_method_invocation_return_error_literal (invocation, XDG_DESKTOP_PORTAL_ERROR,
+                                                     XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                                     "Expected a boolean for annotate");
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
   options = model_generation_options_from_vardict (arg_options, FALSE, &error);
   if (options == NULL)
     {
@@ -399,9 +405,9 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   json_object_set_member (args, "options", json_gvariant_serialize (options));
   model_request_set_media_paths (request, args, sealed_fds);
   json_object_set_string_member (args, "input_json", arg_input_json);
-  if (annotate)
+  xdp_dbus_language1_complete_stream_response (object, invocation, NULL, model_request_get_handle (request));
+  if (annotate && g_variant_get_boolean (annotate))
     {
-      xdp_dbus_language1_complete_stream_annotate (object, invocation, NULL, model_request_get_handle (request));
       if (!sealed_fds->len)
         {
           g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
@@ -411,11 +417,7 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
         }
       model_request_set_annotation_media (request, sealed_fds);
     }
-  else if (g_str_equal (method, "StreamSpokenResponse"))
-    xdp_dbus_language1_complete_stream_spoken_response (object, invocation, NULL, model_request_get_handle (request));
-  else
-    xdp_dbus_language1_complete_stream_response (object, invocation, NULL, model_request_get_handle (request));
-  model_request_run (request, session, method, args);
+  model_request_run (request, session, "StreamResponse", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
@@ -755,8 +757,6 @@ language_iface_init (XdpDbusLanguage1Iface *iface)
   iface->handle_measure_request = handle_language_measure_request;
   iface->handle_stream_response = handle_language_stream_response;
   iface->handle_stream_respond_guided = handle_language_stream_respond_guided;
-  iface->handle_stream_annotate = handle_language_stream_response;
-  iface->handle_stream_spoken_response = handle_language_stream_response;
   iface->handle_stream_submit_tool_results_guided = handle_language_stream_submit_tool_results_guided;
   iface->handle_stream_embed = handle_language_stream_embed;
   iface->handle_stream_classify = handle_language_stream_classify;

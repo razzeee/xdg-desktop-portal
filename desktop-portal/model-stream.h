@@ -11,6 +11,5 @@ void model_set_guided_arguments (JsonObject *args, GVariant *fields, GVariant *t
 void model_request_run (ModelRequest *request, ModelSession *session, const char *method, JsonObject *args);
 
 gboolean model_stream_call (ModelRequest *request, const char *method, JsonObject *args, gboolean streaming,
-                            gboolean retain_until_reply, DexFuture *closed, GString *spoken_text,
-                            GVariant **results, GError **error);
+                            gboolean retain_until_reply, DexFuture *closed, GVariant **results, GError **error);
 void model_report_clip_error (GError **error, unsigned int count);

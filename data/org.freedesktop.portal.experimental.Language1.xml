@@ -255,6 +255,12 @@
         method returns a Request handle immediately. Output chunks are emitted
         as TokenReceived signals; completion, cancellation, and failures are reported through the
         :ref:`org.freedesktop.portal.Request::Response` signal.
+
+        Set the boolean ``annotate`` option to true to highlight regions of
+        one referenced PNG screenshot (at most 7 MiB and 33,554,432 pixels).
+        ImageReceived carries the annotated screenshot before the final
+        TokenReceived carries the answer. Wait for a successful Request::Response
+        before using the pair. By default no image is returned.
     -->
     <method name="StreamResponse">
       <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
@@ -266,70 +272,6 @@
       <arg type="a{sv}" name="options" direction="in"/>
       <arg type="o" name="handle" direction="out"/>
     </method>
-
-    <!--
-        StreamAnnotate:
-        @session_handle: A language generation session
-        @input_json: A generation prompt referencing the PNG screenshot as input_image
-        @media_fds: Sealable memfds referenced by fd_index
-        @options: The same options and defaults as StreamResponse
-        @handle: The request handle
-
-        Answer a question and highlight relevant regions of
-        the screenshot. Supply one PNG (at most 7 MiB and 33,554,432 pixels).
-        Text and audio parts use the same format and grants as StreamResponse.
-        On success ImageReceived carries the annotated screenshot first. The final
-        TokenReceived follows with the answer. Wait for Request::Response for completion.
-    -->
-    <method name="StreamAnnotate">
-      <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
-      <arg type="o" name="session_handle" direction="in"/>
-      <arg type="s" name="input_json" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QList&lt;QDBusUnixFileDescriptor&gt;"/>
-      <arg type="ah" name="media_fds" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In3" value="QVariantMap"/>
-      <arg type="a{sv}" name="options" direction="in"/>
-      <arg type="o" name="handle" direction="out"/>
-    </method>
-
-    <!--
-        StreamSpokenResponse:
-        @session_handle: A language generation session
-        @input_json: A generation prompt in the same format as StreamResponse
-        @media_fds: Sealable memfds referenced by the prompt
-        @options: The same options and defaults as StreamResponse
-        @handle: The request handle
-
-        Generate text and read the complete answer aloud using
-        the assigned speech.synthesize profile and its default voice. Requires
-        SpokenLanguage1 access and separate speech synthesis permission.
-        TokenReceived completes the text stream before AudioReceived starts.
-        Only answer text is synthesized (at most 16 KiB of UTF-8).
-        Request::Response reports success or failure for the whole operation.
-    -->
-    <method name="StreamSpokenResponse">
-      <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
-      <arg type="o" name="session_handle" direction="in"/>
-      <arg type="s" name="input_json" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QList&lt;QDBusUnixFileDescriptor&gt;"/>
-      <arg type="ah" name="media_fds" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In3" value="QVariantMap"/>
-      <arg type="a{sv}" name="options" direction="in"/>
-      <arg type="o" name="handle" direction="out"/>
-    </method>
-
-    <!-- AudioReceived: Headerless interleaved s16le PCM, empty in the final chunk. -->
-    <signal name="AudioReceived">
-      <arg type="o" name="request_handle"/>
-      <arg type="o" name="session_handle"/>
-      <arg type="ay" name="audio">
-        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
-      </arg>
-      <arg type="u" name="sample_rate"/>
-      <arg type="u" name="channels"/>
-      <arg type="s" name="sample_format"/>
-      <arg type="b" name="done"/>
-    </signal>
 
     <!-- ImageReceived: A self-contained image/svg+xml document in a sealed memfd. -->
     <signal name="ImageReceived">
@@ -487,9 +429,8 @@
         @token: Next text fragment, which may be empty on the terminal event
         @done: Whether this is the final text event for the request
 
-        Emitted in order during StreamResponse, StreamAnnotate and StreamSpokenResponse.
-        When @done is true, the text stream has ended. StreamSpokenResponse
-        can still emit AudioReceived for this request.
+        Emitted in order during StreamResponse. When @done is true, the text
+        stream has ended.
     -->
     <signal name="TokenReceived">
       <arg type="o" name="request_handle"/>

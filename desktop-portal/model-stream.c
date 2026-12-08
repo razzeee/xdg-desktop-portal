@@ -50,13 +50,13 @@ typedef struct {
   const char *session;
   gboolean include_reasoning;
   char *snapshot;
-  GString *spoken_text;
   GVariant *tools;
   GVariant *results;
   int64_t rate;
   int64_t channels;
   unsigned clip_count;
   unsigned next_clip;
+  XdpSealedFd *screenshot;
   uint32_t screenshot_width;
   uint32_t screenshot_height;
 } Stream;
@@ -239,7 +239,7 @@ annotation_reply (Stream *s, GError **error)
     const uint8_t *png;
     size_t size;
 
-    bytes = xdp_sealed_fd_get_bytes (model_request_get_annotation_source (s->request), &cause);
+    bytes = xdp_sealed_fd_get_bytes (s->screenshot, &cause);
     if (!bytes)
       {
         g_debug ("Could not map screenshot: %s", cause->message);
@@ -303,12 +303,6 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
     return invalid (error, "Generation completion out of sequence");
   if (g_str_equal (kind, "answer"))
     {
-      if (s->spoken_text)
-        {
-          if (strlen (text) > 16 * 1024 - s->spoken_text->len)
-            return invalid (error, "Spoken answer exceeds 16384 UTF-8 bytes");
-          g_string_append (s->spoken_text, text);
-        }
       if (g_str_equal (s->method, "StreamResponse"))
         emit_text (s, "TokenReceived", text, FALSE);
     }
@@ -320,7 +314,7 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
     }
   else if (g_str_equal (kind, "snapshot"))
     {
-      if (s->snapshot && !g_str_equal (s->method, "StreamAnnotate"))
+      if (s->snapshot && !s->screenshot)
         emit_text (s, "GuidedSnapshotReceived", s->snapshot, FALSE);
       g_set_str (&s->snapshot, snapshot);
     }
@@ -363,7 +357,7 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
           g_variant_dict_insert_value (&results, "usage", g_variant_dict_end (&counts));
         }
       s->results = g_variant_ref_sink (g_variant_dict_end (&results));
-      if (g_str_equal (s->method, "StreamAnnotate"))
+      if (s->screenshot)
         {
           if (s->tools)
             return invalid (error, "Unexpected annotation tool call");
@@ -500,7 +494,7 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
       s->results = g_variant_ref_sink (g_variant_dict_end (&dict));
       return TRUE;
     }
-  if (g_str_equal (s->method, "StreamResponse") || g_str_equal (s->method, "StreamAnnotate") ||
+  if (g_str_equal (s->method, "StreamResponse") ||
       g_str_has_suffix (s->method, "Guided"))
     {
       JsonNode *event = json_object_get_member (reply, "event");
@@ -668,19 +662,17 @@ validate_screenshot (Stream *stream, DexFuture *closed, GError **error)
   g_autoptr(GlyImage) image = NULL;
   g_autoptr(GlyFrame) frame = NULL;
   g_autoptr(GError) cause = NULL;
-  XdpSealedFd *source;
   struct stat st;
   const uint8_t *png;
   size_t size;
   uint32_t width, height;
-  source = model_request_get_annotation_source (stream->request);
-  if (fstat (xdp_sealed_fd_get_fd (source), &st) < 0 || st.st_size < 45 || st.st_size > 7 * 1024 * 1024)
+  if (fstat (xdp_sealed_fd_get_fd (stream->screenshot), &st) < 0 || st.st_size < 45 || st.st_size > 7 * 1024 * 1024)
     {
       g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
                            "Expected a PNG screenshot no larger than 7 MiB");
       return false;
     }
-  bytes = xdp_sealed_fd_get_bytes (source, &cause);
+  bytes = xdp_sealed_fd_get_bytes (stream->screenshot, &cause);
   if (!bytes)
     {
       g_debug ("Could not map screenshot: %s", cause->message);
@@ -791,17 +783,17 @@ prepare_annotation (JsonObject *args, GError **error)
 
 gboolean
 model_stream_call (ModelRequest *request, const char *method, JsonObject *args, gboolean streaming,
-                   gboolean retain_until_reply, DexFuture *closed, GString *spoken_text,
+                   gboolean retain_until_reply, DexFuture *closed,
                    GVariant **results, GError **error)
 {
-  bool annotate = g_str_equal (method, "StreamAnnotate");
   g_autofree char *name = NULL;
-  Stream stream = { .request = request, .method = method, .spoken_text = spoken_text,
+  Stream stream = { .request = request, .method = method,
+                    .screenshot = model_request_get_annotation_source (request),
                     .handle = model_request_get_handle (request),
                     .session = model_request_get_session_handle (request) };
-  if (annotate && (!validate_screenshot (&stream, closed, error) || !prepare_annotation (args, error)))
+  if (stream.screenshot && (!validate_screenshot (&stream, closed, error) || !prepare_annotation (args, error)))
     return FALSE;
-  name = g_strconcat ("aileron.Inference.", annotate ? "StreamResponse" : method, NULL);
+  name = g_strconcat ("aileron.Inference.", method, NULL);
   if (g_str_equal (method, "StreamTranscribeClips"))
     stream.clip_count = json_array_get_length (json_object_get_array_member (args, "media_paths"));
   JsonNode *options = json_object_get_member (args, "options");

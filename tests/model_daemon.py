@@ -36,7 +36,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     "reason": "available",
                 }
             }
-        elif method in ("CreateSession", "CreateSpokenReply"):
+        elif method == "CreateSession":
             with self.session_lock:
                 self.session_count += 1
                 index = self.session_count
@@ -224,7 +224,6 @@ class Handler(socketserver.BaseRequestHandler):
         decision: bool | None = True
         if server.prompt and method in (
             "CreateSession",
-            "CreateSpokenReply",
             "EnableImageInput",
             "EnableAudioInput",
         ):
@@ -237,8 +236,6 @@ class Handler(socketserver.BaseRequestHandler):
                     capability = "language.generate"
                 elif capability in ("vision.describe", "vision.ocr"):
                     capability = "vision.image_to_text"
-            elif method == "CreateSpokenReply":
-                app_id, capability = params["app_id"], "speech.synthesize"
             else:
                 app_id, capability = (
                     server.session_apps[params["session_id"]],
