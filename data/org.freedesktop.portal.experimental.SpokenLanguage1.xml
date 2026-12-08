@@ -148,7 +148,7 @@
         returns ``org.freedesktop.portal.Error.UnsupportedLanguage`` in the
         Request response's ``error_name``. On failure, completed clips remain
         valid and later clips are skipped. The Request response terminates the
-        batch. Available since version 2.
+        batch.
     -->
     <method name="StreamTranscribeClips">
       <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
@@ -168,7 +168,7 @@
         @clip_done: Whether this is the last event for this clip
 
         Clips are emitted in input order. Each completed clip has one
-        clip_done event, even when its text is empty. Available since version 2.
+        clip_done event, even when its text is empty.
     -->
     <signal name="ClipTranscriptionReceived">
       <arg type="o" name="request_handle"/>

@@ -794,7 +794,7 @@ language_new (XdpContext *context)
   language->context = context;
   language->sessions = model_session_store_new ();
 
-  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 5);
+  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 1);
 
   return language;
 }

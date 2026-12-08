@@ -241,7 +241,7 @@
         A role-message array contains objects with ``role``
         (``system``, ``user``, ``assistant``, or ``tool``) and a non-empty
         ``content`` array. Content parts support ``input_text``,
-        ``output_text``, ``input_image`` and (since version 3) ``input_audio``.
+        ``output_text``, ``input_image`` and ``input_audio``.
         Audio parts reference mono 16 kHz PCM16 WAV memfds with MIME type
         ``audio/wav``. Up to eight audio parts and 30 seconds combined are
         accepted in prompt order, interleaved with text and images. Audio
@@ -275,7 +275,7 @@
         @options: The same options and defaults as StreamResponse
         @handle: The request handle
 
-        Since version 4. Answer a question and highlight relevant regions of
+        Answer a question and highlight relevant regions of
         the screenshot. Supply one PNG (at most 7 MiB and 33,554,432 pixels).
         Text and audio parts use the same format and grants as StreamResponse.
         On success ImageReceived carries the annotated screenshot first. The final
@@ -300,7 +300,7 @@
         @options: The same options and defaults as StreamResponse
         @handle: The request handle
 
-        Since version 5. Generate text and read the complete answer aloud using
+        Generate text and read the complete answer aloud using
         the assigned speech.synthesize profile and its default voice. Requires
         SpokenLanguage1 access and separate speech synthesis permission.
         TokenReceived completes the text stream before AudioReceived starts.
@@ -442,7 +442,7 @@
         * ``score``: an array of 2 to 10 description strings ordered from
           lowest to highest level.
 
-        Since version 2 of Language1, the successful Request::Response contains
+        A successful Request::Response contains
         ``answers_json`` (``s``), a JSON object keyed by question name.
         A choice answer contains the selected ``choice`` and per-label
         probabilities. A ``noul`` answer gives the probability of true.
