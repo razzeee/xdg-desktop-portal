@@ -32,7 +32,6 @@ struct _ModelSession
   char *parent_window;
   unsigned enabled_prompt_media;
   DexLimiter *inference_slot;
-  gboolean synthesizing;
   DexFuture *cancelling;
   gint64 last_request_number;
   int64_t cancelled_request_number;
@@ -271,13 +270,6 @@ static const XdpOptionKey request_options[] = {
 static const XdpOptionKey speech_options[] = {
   { "handle_token", G_VARIANT_TYPE_STRING, NULL },
   { "source_language_hint", G_VARIANT_TYPE_STRING, NULL },
-  { "execution_mode", G_VARIANT_TYPE_STRING, validate_execution_mode },
-};
-
-static const XdpOptionKey synthesis_options[] = {
-  { "handle_token", G_VARIANT_TYPE_STRING, NULL },
-  { "voice_id", G_VARIANT_TYPE_STRING, NULL },
-  { "language_hint", G_VARIANT_TYPE_STRING, NULL },
   { "execution_mode", G_VARIANT_TYPE_STRING, validate_execution_mode },
 };
 
@@ -698,26 +690,6 @@ model_speech_options_from_vardict (GVariant  *options,
 }
 
 JsonObject *
-model_synthesis_options_from_vardict (GVariant  *options,
-                                      GError   **error)
-{
-  g_autoptr(GVariant) filtered = NULL;
-
-  filtered = filter_options (options,
-                             synthesis_options,
-                             G_N_ELEMENTS (synthesis_options),
-                             error);
-  if (filtered == NULL)
-    return NULL;
-
-  JsonObject *object = json_object_new ();
-  set_string_option (object, filtered, "execution_mode", "interactive");
-  set_string_option (object, filtered, "voice_id", "");
-  set_string_option (object, filtered, "language_hint", "");
-  return object;
-}
-
-JsonObject *
 model_segment_options_from_vardict (GVariant  *options,
                                     GError   **error)
 {
@@ -1077,7 +1049,6 @@ prompt_permission (ModelRequest *request, const char *parent, const char *capabi
     { "language.embed", N_("Allow %s to compute text embeddings?") },
     { "speech.transcribe", N_("Allow %s to transcribe speech?") },
     { "speech.translate", N_("Allow %s to translate speech into English?") },
-    { "speech.synthesize", N_("Allow %s to synthesize speech?") },
     { "vision.image_to_text", N_("Allow %s to generate text from images?") },
     { "language.audio_input", N_("Allow %s to use audio in language prompts?") },
     { "vision.detect", N_("Allow %s to detect objects in images?") },
@@ -1564,9 +1535,8 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
   DexLimiter *workers = data_workers ();
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) results = NULL;
-  gboolean synth = g_str_equal (method, "StreamSynthesize");
   ModelCallKind kind = model_call_kind (method);
-  gboolean prewarm_claimed = FALSE, synthesis_claimed = FALSE;
+  gboolean prewarm_claimed = FALSE;
   unsigned *media_slot = NULL;
   unsigned prompt_media = 0;
   DexFuture *closed = DEX_FUTURE (request->closed);
@@ -1585,16 +1555,6 @@ model_request_run (ModelRequest *request, ModelSession *session, const char *met
         }
       if (!move_media_slot (&media_slot, pool, &error))
         goto out;
-    }
-  if (synth)
-    {
-      if (session->synthesizing)
-        {
-          g_dbus_error_set_dbus_error (&error, "org.freedesktop.DBus.Error.Failed",
-                                       "aileron.Inference.InvalidInput: synthesis already in progress", NULL);
-          goto out;
-        }
-      session->synthesizing = synthesis_claimed = TRUE;
     }
   if (kind == MODEL_CALL_PREWARM)
     {
@@ -1668,8 +1628,6 @@ out:
     (*media_slot)--;
   if (prewarm_claimed)
     active_prewarm--;
-  if (synthesis_claimed)
-    session->synthesizing = FALSE;
   if (request->request_closed_seen || model_request_cancel_if_session_closed (request))
     return;
   if (error)

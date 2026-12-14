@@ -49,18 +49,6 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (SpokenLanguage, g_object_unref)
 static const char * const spoken_language_use_cases[] = {
   "speech.transcribe",
   "speech.translate",
-  "speech.synthesize",
-  NULL,
-};
-
-static const char * const spoken_language_transcribe_use_cases[] = {
-  "speech.transcribe",
-  "speech.translate",
-  NULL,
-};
-
-static const char * const spoken_language_synthesize_use_cases[] = {
-  "speech.synthesize",
   NULL,
 };
 
@@ -250,7 +238,7 @@ handle_spoken_language_stream_transcribe (XdpDbusSpokenLanguage1 *object,
   if (!model_session_ensure_use_case (invocation,
                                       session,
                                       method,
-                                       spoken_language_transcribe_use_cases))
+                                       spoken_language_use_cases))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
   options = model_speech_options_from_vardict (arg_options, &error);
@@ -340,95 +328,6 @@ handle_spoken_language_stream_transcribe (XdpDbusSpokenLanguage1 *object,
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
 
-static const char *
-synthesis_input_error (const char *text, JsonObject *options)
-{
-  if (strlen (text) > 16 * 1024)
-    return "aileron.Inference.InvalidInput: synthesis text exceeds 16384 UTF-8 bytes";
-  while (*text && g_unichar_isspace (g_utf8_get_char (text)))
-    text = g_utf8_next_char (text);
-  if (!*text)
-    return "aileron.Inference.InvalidInput: synthesis text must not be empty";
-  if (strlen (json_object_get_string_member (options, "voice_id")) > 128)
-    return "aileron.Inference.InvalidInput: voice ID exceeds 128 UTF-8 bytes";
-  if (strlen (json_object_get_string_member (options, "language_hint")) > 64)
-    return "aileron.Inference.InvalidInput: language hint exceeds 64 UTF-8 bytes";
-  return NULL;
-}
-
-static gboolean
-handle_spoken_language_stream_synthesize (XdpDbusSpokenLanguage1 *object,
-                                          GDBusMethodInvocation  *invocation,
-                                          const char             *arg_session_handle,
-                                          const char             *arg_text,
-                                          GVariant               *arg_options)
-{
-  SpokenLanguage *spoken_language = (SpokenLanguage *) object;
-  XdpAppInfo *app_info = xdp_invocation_get_app_info (invocation);
-  g_autoptr(ModelSession) session = NULL;
-  g_autoptr(ModelRequest) request = NULL;
-  g_autoptr(JsonObject) options = NULL;
-  g_autoptr(GError) error = NULL;
-
-  session = model_session_lookup (spoken_language->sessions,
-                                  invocation,
-                                  arg_session_handle);
-  if (session == NULL)
-    return G_DBUS_METHOD_INVOCATION_HANDLED;
-
-  if (!model_session_ensure_use_case (invocation,
-                                      session,
-                                      "StreamSynthesize",
-                                       spoken_language_synthesize_use_cases))
-    return G_DBUS_METHOD_INVOCATION_HANDLED;
-
-  if (arg_text[0] == '\0')
-    {
-      g_dbus_method_invocation_return_error (invocation,
-                                             XDG_DESKTOP_PORTAL_ERROR,
-                                             XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
-                                             "Synthesis text must not be empty");
-      return G_DBUS_METHOD_INVOCATION_HANDLED;
-    }
-
-  options = model_synthesis_options_from_vardict (arg_options, &error);
-  if (options == NULL)
-    {
-      g_dbus_method_invocation_return_gerror (invocation, error);
-      return G_DBUS_METHOD_INVOCATION_HANDLED;
-    }
-
-  request = model_request_new (spoken_language->context,
-                               app_info,
-                               G_DBUS_INTERFACE_SKELETON (spoken_language),
-                               model_session_get_session (session),
-                               arg_options,
-                               &error);
-  if (request == NULL)
-    {
-      g_dbus_method_invocation_return_gerror (invocation, error);
-      return G_DBUS_METHOD_INVOCATION_HANDLED;
-    }
-
-  g_autoptr(JsonObject) args = json_object_new ();
-  xdp_dbus_spoken_language1_complete_stream_synthesize (
-    object,
-    invocation,
-    model_request_get_handle (request));
-  const char *invalid = synthesis_input_error (arg_text, options);
-  if (invalid)
-    {
-      error = g_dbus_error_new_for_dbus_error ("org.freedesktop.DBus.Error.Failed", invalid);
-      model_request_emit_error (request, error);
-      return G_DBUS_METHOD_INVOCATION_HANDLED;
-    }
-  json_object_set_object_member (args, "options", g_steal_pointer (&options));
-  json_object_set_string_member (args, "text", arg_text);
-  model_request_run (request, session, "StreamSynthesize", args);
-
-  return G_DBUS_METHOD_INVOCATION_HANDLED;
-}
-
 static void
 spoken_language_iface_init (XdpDbusSpokenLanguage1Iface *iface)
 {
@@ -437,7 +336,6 @@ spoken_language_iface_init (XdpDbusSpokenLanguage1Iface *iface)
   iface->handle_prewarm = handle_spoken_language_prewarm;
   iface->handle_stream_transcribe = handle_spoken_language_stream_transcribe;
   iface->handle_stream_transcribe_clips = handle_spoken_language_stream_transcribe;
-  iface->handle_stream_synthesize = handle_spoken_language_stream_synthesize;
 }
 
 static void

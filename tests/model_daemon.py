@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
 
-import base64
 import fcntl
 import json
 import socketserver
@@ -119,16 +118,6 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                 }[method]
             }
             yield {"token": ""}
-        elif method == "StreamSynthesize":
-            for audio in (b"\x01\x00\x02\x00", b"\x03\x00\x04\x00", b""):
-                yield {
-                    "chunk": {
-                        "sample_rate": 24000,
-                        "channels": 1,
-                        "sample_format": "s16le",
-                        "audio_base64": base64.b64encode(audio).decode(),
-                    }
-                }
         elif method in ("StreamDetect", "StreamSegment"):
             record = {
                 "label": "cat",
