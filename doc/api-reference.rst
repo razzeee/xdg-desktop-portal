@@ -66,3 +66,6 @@ replacement will be documented in :doc:`org.freedesktop.host.portal.Registry
    doc-org.freedesktop.portal.Usb.rst
    doc-org.freedesktop.portal.Wallpaper.rst
    doc-org.freedesktop.portal.experimental.Credential.rst
+   doc-org.freedesktop.portal.experimental.Language1.rst
+   doc-org.freedesktop.portal.experimental.SpokenLanguage1.rst
+   doc-org.freedesktop.portal.experimental.Vision1.rst
