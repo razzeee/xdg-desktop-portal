@@ -547,11 +547,9 @@ class TestModelPortals:
         ]
 
     def test_close_stalled_prewarm(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
+        language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         daemon.method_to_stall_on_arrival = "Prewarm"
-        request = xdp.Request(dbus_con, interface)
+        request = xdp.Request(dbus_con, language)
         with _close_when(request, lambda: bool(daemon.calls["Prewarm"])):
             assert (
                 request.call("Prewarm", session_handle=session.handle, options={})
@@ -559,19 +557,17 @@ class TestModelPortals:
             )
         xdp.wait_for(lambda: bool(daemon.calls["EndSession"]) and session.closed)
         with _expect_dbus_error(ACCESS_DENIED):
-            interface.StreamSynthesize(session.handle, "test", {})
-        assert not daemon.calls["StreamSynthesize"]
+            language.StreamEmbed(session.handle, "test", {})
+        assert not daemon.calls["StreamEmbed"]
 
     def test_disconnect_before_stream_reply(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
+        language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.embed")
         replies = daemon.replies
         daemon.replies = lambda method, params: (
-            iter(()) if method == "StreamSynthesize" else replies(method, params)
+            iter(()) if method == "StreamEmbed" else replies(method, params)
         )
-        response = xdp.Request(dbus_con, interface).call(
-            "StreamSynthesize", session_handle=session.handle, text="test", options={}
+        response = xdp.Request(dbus_con, language).call(
+            "StreamEmbed", session_handle=session.handle, text="test", options={}
         )
         assert response is not None and response.response == 2
         assert "Daemon closed before its final reply" in response.results["error"]
@@ -685,42 +681,6 @@ class TestModelPortals:
         daemon.release.set()
         xdp.wait_for(lambda: len(daemon.calls["StreamResponse"]) == 16)
 
-    @pytest.mark.parametrize(
-        "changed",
-        [
-            {"channels": 2},
-            {"audio_base64": "AA=="},
-            {"channels": 1.5},
-            {"sample_format": 42},
-            {"sample_rate": 24000.1},
-        ],
-    )
-    def test_invalid_synthesis_chunk(self, daemon, portals, dbus_con, changed):
-        speech, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
-        replies = daemon.replies
-
-        def invalid_chunk(method, params):
-            for index, reply in enumerate(replies(method, params)):
-                if method == "StreamSynthesize" and index == 1:
-                    reply["chunk"].update(changed)
-                yield reply
-
-        daemon.replies = invalid_chunk
-        response = xdp.Request(dbus_con, speech).call(
-            "StreamSynthesize", session_handle=session.handle, text="audio", options={}
-        )
-        assert response is not None
-        assert response.response == 2
-        assert response.results["error_name"] == "org.freedesktop.DBus.Error.Failed"
-        assert "aileron.Inference.GenerationFailed" in response.results["error"]
-        response = xdp.Request(dbus_con, speech).call(
-            "Prewarm", session_handle=session.handle, options={}
-        )
-        assert response is not None
-        assert response.response == 0
-
     @pytest.mark.parametrize("field", ["kind", "finish_reason"])
     def test_invalid_generation_field(self, daemon, portals, dbus_con, field):
         language, session, _, _ = _create_session(
@@ -749,21 +709,6 @@ class TestModelPortals:
         )
         assert response is not None
         assert response.response == 0
-
-    def test_overlapping_synthesis_error(self, daemon, portals, dbus_con):
-        speech, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
-        daemon.method_to_stall_on_arrival = "StreamSynthesize"
-        speech.StreamSynthesize(session.handle, "first", {})
-        xdp.wait_for(lambda: bool(daemon.calls["StreamSynthesize"]))
-        response = xdp.Request(dbus_con, speech).call(
-            "StreamSynthesize", session_handle=session.handle, text="second", options={}
-        )
-        assert response is not None
-        assert response.response == 2
-        assert response.results["error_name"] == "org.freedesktop.DBus.Error.Failed"
-        assert "aileron.Inference.InvalidInput" in response.results["error"]
 
     def test_cancel_reasoning_query(self, daemon, portals, dbus_con):
         language, session, _, _ = _create_session(
@@ -1481,6 +1426,7 @@ class TestModelPortals:
         (
             pytest.param(LANGUAGE, "language.unknown", id="language"),
             pytest.param(SPOKEN_LANGUAGE, "speech.unknown", id="spoken-language"),
+            pytest.param(SPOKEN_LANGUAGE, "speech.synthesize", id="speech-output"),
             pytest.param(VISION, "vision.unknown", id="vision"),
         ),
     )
@@ -1612,7 +1558,7 @@ class TestModelPortals:
 
     def test_retry_failed_session_close(self, daemon, portals, dbus_con):
         speech, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
+            dbus_con, SPOKEN_LANGUAGE, "speech.transcribe"
         )
         daemon.failure = {"error": "org.varlink.service.MethodNotImplemented"}
         with _expect_dbus_error("org.freedesktop.DBus.Error.Failed"):
@@ -1973,50 +1919,6 @@ class TestModelPortals:
         ]
         _close_session(session)
 
-    def test_spoken_language_stream_synthesize(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
-
-        with _record_signals(
-            dbus_con, SPOKEN_LANGUAGE, ("ModelLoading", "AudioReceived")
-        ) as signals:
-            request = xdp.Request(dbus_con, interface)
-            response = _call_as_session_owner(
-                SPOKEN_LANGUAGE,
-                request,
-                "StreamSynthesize",
-                session_handle=session.handle,
-                text="Hello.",
-                options={
-                    "voice_id": dbus.String("voice-1", variant_level=1),
-                    "language_hint": dbus.String("en", variant_level=1),
-                    "execution_mode": dbus.String("background", variant_level=1),
-                },
-            )
-
-        assert response is not None
-        assert response.response == 0
-        assert daemon.calls["StreamSynthesize"] == [
-            {
-                "session_id": "private-id",
-                "request_number": 1,
-                "text": "Hello.",
-                "options": {
-                    "voice_id": "voice-1",
-                    "language_hint": "en",
-                    "execution_mode": "background",
-                },
-            }
-        ]
-        _assert_loading(signals["ModelLoading"], request, session)
-        assert _payloads(signals["AudioReceived"], request, session) == [
-            (b"\x01\x00\x02\x00", 24000, 1, "s16le", False),
-            (b"\x03\x00\x04\x00", 24000, 1, "s16le", False),
-            (b"", 24000, 1, "s16le", True),
-        ]
-        _close_session(session)
-
     @pytest.mark.parametrize(
         "method,use_case,signal_name,expected_payloads", VISION_STREAMS
     )
@@ -2119,13 +2021,6 @@ class TestModelPortals:
                 {"text": "text"},
                 id="language",
             ),
-            pytest.param(
-                SPOKEN_LANGUAGE,
-                "speech.transcribe",
-                "StreamSynthesize",
-                {"text": "text"},
-                id="spoken-language",
-            ),
         ),
     )
     def test_stream_method_rejects_wrong_use_case(
@@ -2162,50 +2057,6 @@ class TestModelPortals:
             os.close(fd)
 
         assert not daemon.calls.get("StreamSegment")
-        _close_session(session)
-
-    @pytest.mark.parametrize(
-        "text,options",
-        [
-            ("\u2003", {}),
-            ("a" * 16385, {}),
-            ("audio", {"voice_id": "é" * 65}),
-            ("audio", {"language_hint": "x" * 65}),
-        ],
-        ids=["blank", "long-text", "long-voice", "long-language"],
-    )
-    def test_synthesis_input_failure(self, daemon, portals, dbus_con, text, options):
-        speech, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
-        with _record_signals(dbus_con, SPOKEN_LANGUAGE, ("ModelLoading",)) as signals:
-            response = xdp.Request(dbus_con, speech).call(
-                "StreamSynthesize",
-                session_handle=session.handle,
-                text=text,
-                options=dict(options),
-            )
-        assert response is not None
-        assert response.response == 2
-        assert response.results["error_name"] == "org.freedesktop.DBus.Error.Failed"
-        assert "aileron.Inference.InvalidInput" in response.results["error"]
-        assert not signals["ModelLoading"]
-        assert not daemon.calls["StreamSynthesize"]
-
-    def test_synthesize_rejects_empty_text(self, daemon, portals, dbus_con):
-        interface, session, _, _ = _create_session(
-            dbus_con, SPOKEN_LANGUAGE, "speech.synthesize"
-        )
-
-        with _expect_dbus_error(INVALID_ARGUMENT):
-            xdp.Request(dbus_con, interface).call(
-                "StreamSynthesize",
-                session_handle=session.handle,
-                text="",
-                options={},
-            )
-
-        assert not daemon.calls.get("StreamSynthesize")
         _close_session(session)
 
     def test_stream_rejects_unsealable_file(self, daemon, portals, dbus_con, tmp_path):

@@ -14,8 +14,7 @@
       **Version**: Experimental 🧪
 
       Supported use-cases are ``speech.transcribe`` for verbatim source-language
-      transcription, ``speech.translate`` for speech-to-English translation, and
-      ``speech.synthesize`` for text-to-speech.
+      transcription and ``speech.translate`` for speech-to-English translation.
 
       Methods returning request handles accept the standard ``handle_token``
       option. ``handle_token`` is a caller-chosen object-path token used to
@@ -27,9 +26,8 @@
       predict the Session path returned as ``session_handle`` in the request
       response. StreamTranscribe and StreamTranscribeClips also accept the string
       options ``source_language_hint`` and ``execution_mode``
-      (``interactive`` or ``background``). StreamSynthesize accepts ``voice_id``,
-      ``language_hint``, and ``execution_mode``. Hints and voice IDs default to
-      empty strings, and ``execution_mode`` defaults to ``interactive``. Other option keys are reserved.
+      (``interactive`` or ``background``). The source language hint defaults to an
+      empty string, and ``execution_mode`` defaults to ``interactive``. Other option keys are reserved.
       Failed request responses may include ``error`` and
       ``error_name`` strings in the results vardict. Stream payload signals are
       sent only to the caller that owns the request and are correlated by
@@ -50,7 +48,7 @@
   <interface name="org.freedesktop.portal.experimental.SpokenLanguage1">
     <!--
         GetUseCaseAvailability:
-        @use_case: ``speech.transcribe``, ``speech.translate``, or ``speech.synthesize``
+        @use_case: ``speech.transcribe`` or ``speech.translate``
         @options: Reserved vardict; no keys are currently defined
         @availability: Struct containing is_available, a stable availability status code, and human-readable reason
 
@@ -177,24 +175,6 @@
       <arg type="s" name="text"/>
       <arg type="b" name="clip_done"/>
     </signal>
-    <!--
-        StreamSynthesize:
-        @session_handle: A synthesis session returned by CreateSession
-        @text: Non-empty phrase to synthesize
-        @options: Vardict with optional ``handle_token``, ``voice_id``, ``language_hint``, and ``execution_mode`` strings
-        @handle: Object path for the :ref:`org.freedesktop.portal.Request` object representing this call
-
-        Starts streaming interleaved PCM audio for one phrase. The method returns
-        a Request handle immediately. Chunks are emitted as AudioReceived signals;
-        completion, cancellation, and failures are reported through the Request.
-    -->
-    <method name="StreamSynthesize">
-      <arg type="o" name="session_handle" direction="in"/>
-      <arg type="s" name="text" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QVariantMap"/>
-      <arg type="a{sv}" name="options" direction="in"/>
-      <arg type="o" name="handle" direction="out"/>
-    </method>
 
     <!--
         ModelLoading:
@@ -225,33 +205,6 @@
       <arg type="o" name="request_handle"/>
       <arg type="o" name="session_handle"/>
       <arg type="s" name="text"/>
-      <arg type="b" name="done"/>
-    </signal>
-
-    <!--
-        AudioReceived:
-        @request_handle: Request that produced this event
-        @session_handle: SpokenLanguage session used by the request
-        @audio: Headerless, interleaved PCM frames; possibly empty at the end
-        @sample_rate: Number of PCM frames per second
-        @channels: Number of interleaved audio channels
-        @sample_format: PCM sample encoding; version 1 emits ``s16le``
-        @done: Whether this is the terminal stream event for the request
-
-        Emitted in order during StreamSynthesize. ``s16le`` means signed 16-bit
-        little-endian samples. The format, rate, and channel count are constant
-        within a request. When @done is true, no later stream payload signal is
-        emitted for @request_handle.
-    -->
-    <signal name="AudioReceived">
-      <arg type="o" name="request_handle"/>
-      <arg type="o" name="session_handle"/>
-      <arg type="ay" name="audio">
-        <annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/>
-      </arg>
-      <arg type="u" name="sample_rate"/>
-      <arg type="u" name="channels"/>
-      <arg type="s" name="sample_format"/>
       <arg type="b" name="done"/>
     </signal>
 

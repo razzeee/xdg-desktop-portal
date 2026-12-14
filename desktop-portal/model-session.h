@@ -66,8 +66,6 @@ JsonObject * model_request_options_from_vardict (GVariant  *options,
 JsonObject * model_speech_options_from_vardict (GVariant  *options,
                                                GError   **error);
 
-JsonObject * model_synthesis_options_from_vardict (GVariant  *options,
-                                                  GError   **error);
 
 JsonObject * model_segment_options_from_vardict (GVariant  *options,
                                                 GError   **error);

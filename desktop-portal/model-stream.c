@@ -47,8 +47,6 @@ typedef struct {
   char *snapshot;
   GVariant *tools;
   GVariant *results;
-  int64_t rate;
-  int64_t channels;
   unsigned clip_count;
   unsigned next_clip;
 } Stream;
@@ -258,45 +256,6 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
 }
 
 static gboolean
-invalid_audio (GError **error, const char *reason)
-{
-  g_autofree char *message = g_strconcat ("aileron.Inference.GenerationFailed: ", reason, NULL);
-  g_dbus_error_set_dbus_error (error, "org.freedesktop.DBus.Error.Failed", message, NULL);
-  return FALSE;
-}
-
-static gboolean
-audio_reply (Stream *s, JsonObject *chunk, gboolean final, GError **error)
-{
-  const char *encoded = string_member (chunk, "audio_base64", NULL);
-  const char *format = string_member (chunk, "sample_format", NULL);
-  JsonNode *rate_node = json_object_get_member (chunk, "sample_rate");
-  JsonNode *channels_node = json_object_get_member (chunk, "channels");
-  if (!rate_node || json_node_get_value_type (rate_node) != G_TYPE_INT64 ||
-      !channels_node || json_node_get_value_type (channels_node) != G_TYPE_INT64)
-    return invalid_audio (error, "Expected integer sample rate and channel count");
-  int64_t rate = json_node_get_int (rate_node);
-  int64_t channels = json_node_get_int (channels_node);
-  if (!encoded || strlen (encoded) > 349528 || g_strcmp0 (format, "s16le") != 0 ||
-      rate < 8000 || rate > 192000 || channels < 1 || channels > 2 ||
-      (s->rate && (rate != s->rate || channels != s->channels)))
-    return invalid_audio (error, "Invalid synthesized audio metadata");
-  size_t length;
-  g_autofree uint8_t *pcm = g_base64_decode (encoded, &length);
-  g_autofree char *canonical = g_base64_encode (pcm, length);
-  if (!g_str_equal (encoded, canonical) || length > 262144 || length % (channels * 2) ||
-      final != (length == 0) || (final && !s->rate))
-    return invalid_audio (error, "Invalid synthesized audio frame");
-  s->rate = rate;
-  s->channels = channels;
-  model_request_emit_signal (s->request, "AudioReceived",
-    g_variant_new ("(oo@ayuusb)", s->handle, s->session,
-                   g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, pcm, length, 1),
-                   (uint32_t) rate, (uint32_t) channels, format, final));
-  return TRUE;
-}
-
-static gboolean
 measurement_reply (Stream *stream, JsonObject *reply, GError **error)
 {
   JsonNode *node = json_object_get_member (reply, "measurement");
@@ -377,13 +336,6 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
       return event && JSON_NODE_HOLDS_OBJECT (event)
                ? generation_reply (s, json_node_get_object (event), final, error)
                : invalid (error, "Missing generation event");
-    }
-  if (g_str_equal (s->method, "StreamSynthesize"))
-    {
-      JsonNode *chunk = json_object_get_member (reply, "chunk");
-      return chunk && JSON_NODE_HOLDS_OBJECT (chunk)
-               ? audio_reply (s, json_node_get_object (chunk), final, error)
-               : invalid_audio (error, "Missing audio chunk");
     }
   if (g_str_equal (s->method, "StreamTranscribeClips"))
     {
