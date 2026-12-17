@@ -82,7 +82,7 @@ These instructions are for Fedora, where you will need these packages:
 
 .. code-block::
 
-   sudo dnf install json-glib-devel fuse3-devel gdk-pixbuf2-devel pipewire-devel python3-sphinx flatpak-devel python3-furo python-sphinxext-opengraph python-sphinx-copybutton
+   sudo dnf install json-glib-devel fuse3-devel gdk-pixbuf2-devel glycin-devel glycin-loaders pipewire-devel python3-sphinx flatpak-devel python3-furo python-sphinxext-opengraph python-sphinx-copybutton
 
 Then you can build and serve the website with:
 

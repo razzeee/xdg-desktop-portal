@@ -2,6 +2,11 @@
  * SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
  */
 #include "config.h"
+#include <stdbool.h>
+#include <sys/stat.h>
+
+#include <glycin.h>
+
 #include "model-stream.h"
 #include "xdp-utils.h"
 
@@ -49,6 +54,9 @@ typedef struct {
   GVariant *results;
   unsigned clip_count;
   unsigned next_clip;
+  XdpSealedFd *screenshot;
+  uint32_t screenshot_width;
+  uint32_t screenshot_height;
 } Stream;
 
 static gboolean
@@ -174,6 +182,111 @@ string_member (JsonObject *object, const char *key, const char *fallback)
   return json_node_get_value_type (node) == G_TYPE_STRING ? json_node_get_string (node) : NULL;
 }
 
+static int64_t
+annotation_coordinate (JsonObject *box, const char *name)
+{
+  JsonNode *value;
+  value = json_object_get_member (box, name);
+  if (!value || json_node_get_value_type (value) != G_TYPE_INT64)
+    return -1;
+  return json_node_get_int (value);
+}
+
+static bool
+annotation_reply (Stream *s, GError **error)
+{
+  g_autoptr(GError) cause = NULL;
+  g_autoptr(JsonParser) parser = NULL;
+  JsonNode *root, *regions;
+  JsonObject *object;
+  JsonArray *boxes;
+  const char *answer;
+  if (!s->snapshot)
+    return invalid (error, "Missing annotation snapshot");
+  parser = json_parser_new ();
+  if (!json_parser_load_from_data (parser, s->snapshot, -1, &cause))
+    {
+      g_debug ("Invalid annotation snapshot: %s", cause->message);
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED,
+                           "Invalid annotation snapshot");
+      return false;
+    }
+  root = json_parser_get_root (parser);
+  if (!root || !JSON_NODE_HOLDS_OBJECT (root))
+    return invalid (error, "Invalid annotation snapshot");
+  object = json_node_get_object (root);
+  answer = string_member (object, "answer", NULL);
+  regions = json_object_get_member (object, "regions");
+  if (!answer || !regions || !JSON_NODE_HOLDS_ARRAY (regions))
+    return invalid (error, "Missing annotation answer or regions");
+  boxes = json_node_get_array (regions);
+  if (json_array_get_length (boxes) > 32)
+    return invalid (error, "Too many annotation regions");
+
+  g_autoptr(GString) svg = NULL;
+  svg = g_string_new (NULL);
+  g_string_append_printf (svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                          "xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"%u\" height=\"%u\" "
+                          "viewBox=\"0 0 1000 1000\" preserveAspectRatio=\"none\">",
+                          s->screenshot_width, s->screenshot_height);
+  {
+    g_autoptr(GBytes) bytes = NULL;
+    g_autofree char *encoded = NULL;
+    const uint8_t *png;
+    size_t size;
+
+    bytes = xdp_sealed_fd_get_bytes (s->screenshot, &cause);
+    if (!bytes)
+      {
+        g_debug ("Could not map screenshot: %s", cause->message);
+        g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED, "Could not read screenshot");
+        return false;
+      }
+    png = g_bytes_get_data (bytes, &size);
+    encoded = g_base64_encode (png, size);
+    g_string_append_printf (svg, "<image width=\"1000\" height=\"1000\" preserveAspectRatio=\"none\" "
+                            "xlink:href=\"data:image/png;base64,%s\"/>", encoded);
+  }
+  for (size_t i = 0; i < json_array_get_length (boxes); i++)
+    {
+      JsonNode *node;
+      JsonObject *box;
+      int64_t left, top, right, bottom;
+      node = json_array_get_element (boxes, i);
+      if (!JSON_NODE_HOLDS_OBJECT (node))
+        return invalid (error, "Invalid annotation region");
+      box = json_node_get_object (node);
+      left = annotation_coordinate (box, "xmin");
+      top = annotation_coordinate (box, "ymin");
+      right = annotation_coordinate (box, "xmax");
+      bottom = annotation_coordinate (box, "ymax");
+      if (left < 0 || top < 0 || right > 1000 || bottom > 1000 || right <= left || bottom <= top)
+        return invalid (error, "Invalid annotation region");
+      g_string_append_printf (svg, "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" "
+                              "fill=\"none\" stroke=\"#e01b24\" stroke-width=\"4\"/>",
+                              (int) left, (int) top, (int) (right - left), (int) (bottom - top));
+    }
+  g_string_append (svg, "</svg>");
+  g_autoptr(GBytes) document = NULL;
+  g_autoptr(XdpSealedFd) image = NULL;
+  document = g_string_free_to_bytes (g_steal_pointer (&svg));
+  image = xdp_sealed_fd_new_from_bytes (document, &cause);
+  if (!image || !model_request_emit_image (s->request, image, &cause))
+    {
+      if (g_error_matches (cause, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_CANCELLED, "Request closed");
+      else
+        {
+          g_debug ("Could not deliver annotated screenshot: %s", cause->message);
+          g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED,
+                               "Could not deliver annotated screenshot");
+        }
+      return false;
+    }
+  emit_text (s, "TokenReceived", answer, TRUE);
+  return TRUE;
+}
+
 static gboolean
 generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
 {
@@ -197,7 +310,7 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
     }
   else if (g_str_equal (kind, "snapshot"))
     {
-      if (s->snapshot)
+      if (s->snapshot && !s->screenshot)
         emit_text (s, "GuidedSnapshotReceived", s->snapshot, FALSE);
       g_set_str (&s->snapshot, snapshot);
     }
@@ -240,6 +353,12 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
           g_variant_dict_insert_value (&results, "usage", g_variant_dict_end (&counts));
         }
       s->results = g_variant_ref_sink (g_variant_dict_end (&results));
+      if (s->screenshot)
+        {
+          if (s->tools)
+            return invalid (error, "Unexpected annotation tool call");
+          return annotation_reply (s, error);
+        }
       if (s->tools)
         model_request_emit_signal (s->request, "GuidedToolCallsReceived",
           g_variant_new ("(oo@a(sss)b)", s->handle, s->session, s->tools, TRUE));
@@ -330,7 +449,8 @@ on_reply (JsonObject *reply, gboolean final, gpointer data, GError **error)
       s->results = g_variant_ref_sink (g_variant_dict_end (&dict));
       return TRUE;
     }
-  if (g_str_equal (s->method, "StreamResponse") || g_str_has_suffix (s->method, "Guided"))
+  if (g_str_equal (s->method, "StreamResponse") ||
+      g_str_has_suffix (s->method, "Guided"))
     {
       JsonNode *event = json_object_get_member (reply, "event");
       return event && JSON_NODE_HOLDS_OBJECT (event)
@@ -479,14 +599,150 @@ model_report_clip_error (GError **error, unsigned int count)
     g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, code, message);
 }
 
+static bool
+validate_screenshot (Stream *stream, DexFuture *closed, GError **error)
+{
+  static const DexAsyncPairInfo load =
+    DEX_ASYNC_PAIR_INFO_OBJECT (gly_loader_load_async, gly_loader_load_finish);
+  static const DexAsyncPairInfo decode =
+    DEX_ASYNC_PAIR_INFO_OBJECT (gly_image_next_frame_async, gly_image_next_frame_finish);
+  g_autoptr(GBytes) bytes = NULL;
+  g_autoptr(GlyLoader) loader = NULL;
+  g_autoptr(GlyImage) image = NULL;
+  g_autoptr(GlyFrame) frame = NULL;
+  g_autoptr(GError) cause = NULL;
+  struct stat st;
+  const uint8_t *png;
+  size_t size;
+  uint32_t width, height;
+  if (fstat (xdp_sealed_fd_get_fd (stream->screenshot), &st) < 0 || st.st_size < 45 || st.st_size > 7 * 1024 * 1024)
+    {
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                           "Expected a PNG screenshot no larger than 7 MiB");
+      return false;
+    }
+  bytes = xdp_sealed_fd_get_bytes (stream->screenshot, &cause);
+  if (!bytes)
+    {
+      g_debug ("Could not map screenshot: %s", cause->message);
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED, "Could not read screenshot");
+      return false;
+    }
+  png = g_bytes_get_data (bytes, &size);
+  if (memcmp (png, "\x89PNG\r\n\x1a\n", 8) != 0 ||
+      memcmp (png + size - 12, "\0\0\0\0IEND\xae\x42\x60\x82", 12) != 0)
+    {
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                           "Expected a complete PNG screenshot");
+      return false;
+    }
+
+  loader = gly_loader_new_for_bytes (bytes);
+  gly_loader_set_sandbox_selector (loader, GLY_SANDBOX_SELECTOR_BWRAP);
+  gly_loader_set_apply_transformations (loader, FALSE);
+  image = dex_await_object (dex_future_first (dex_ref (closed), dex_async_pair_new (loader, &load), NULL), &cause);
+  if (!image)
+    goto decode_failed;
+  width = gly_image_get_width (image);
+  height = gly_image_get_height (image);
+  if (!g_str_equal (gly_image_get_mime_type (image), "image/png") ||
+      width == 0 || height == 0 || (uint64_t) width * height > 32 * 1024 * 1024)
+    {
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                           "Expected a PNG screenshot within the pixel limit");
+      return false;
+    }
+  frame = dex_await_object (dex_future_first (dex_ref (closed), dex_async_pair_new (image, &decode), NULL), &cause);
+  if (!frame)
+    goto decode_failed;
+  stream->screenshot_width = width;
+  stream->screenshot_height = height;
+  return true;
+
+decode_failed:
+  if (dex_future_is_rejected (closed))
+    g_propagate_error (error, g_steal_pointer (&cause));
+  else
+    {
+      g_debug ("Could not decode screenshot: %s", cause->message);
+      g_set_error_literal (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                           "Could not decode screenshot");
+    }
+  return false;
+}
+
+static bool
+prepare_annotation (JsonObject *args, GError **error)
+{
+  JsonNode *root, *last_node;
+  JsonArray *parts;
+  JsonObject *last;
+  g_autoptr(JsonParser) parser = NULL;
+  parser = json_parser_new ();
+  if (!json_parser_load_from_data (parser, json_object_get_string_member (args, "input_json"), -1, error))
+    return FALSE;
+  root = json_parser_get_root (parser);
+  parts = json_node_get_array (root);
+  last_node = json_array_get_element (parts, json_array_get_length (parts) - 1);
+  if (!JSON_NODE_HOLDS_OBJECT (last_node))
+    return invalid (error, "Invalid screenshot prompt");
+  last = json_node_get_object (last_node);
+  if (json_object_has_member (last, "role"))
+    {
+      if (g_str_equal (json_object_get_string_member_with_default (last, "role", ""), "user"))
+        parts = json_object_get_array_member (last, "content");
+      else
+        {
+          g_autoptr(JsonObject) user = NULL;
+          g_autoptr(JsonArray) content = NULL;
+          user = json_object_new ();
+          content = json_array_new ();
+          json_object_set_string_member (user, "role", "user");
+          JsonArray *messages = parts;
+          parts = content;
+          json_object_set_array_member (user, "content", g_steal_pointer (&content));
+          json_array_add_object_element (messages, g_steal_pointer (&user));
+        }
+    }
+  if (!parts)
+    return invalid (error, "Invalid screenshot prompt");
+  g_autoptr(JsonObject) instruction = NULL;
+  instruction = json_object_new ();
+  json_object_set_string_member (instruction, "type", "input_text");
+  json_object_set_string_member (instruction, "text",
+    "Answer the question and locate the relevant objects on the screenshot. "
+    "Give each bounding box as ymin, xmin, ymax, xmax, normalized to 0-1000 "
+    "from the top and left of the image. Use an empty regions array if there is nothing to highlight.");
+  json_array_add_object_element (parts, g_steal_pointer (&instruction));
+  g_autofree char *prompt = NULL;
+  prompt = json_to_string (root, FALSE);
+  json_object_set_string_member (args, "input_json", prompt);
+#define POSITION "{\"type\":\"integer\",\"minimum\":0,\"maximum\":999}"
+#define EXTENT "{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}"
+  json_object_set_string_member (json_object_get_object_member (args, "options"), "response_schema",
+    "{\"type\":\"object\",\"required\":[\"answer\",\"regions\"],\"additionalProperties\":false,"
+    "\"properties\":{\"answer\":{\"type\":\"string\"},\"regions\":{\"type\":\"array\",\"maxItems\":32,"
+    "\"items\":{\"type\":\"object\",\"required\":[\"ymin\",\"xmin\",\"ymax\",\"xmax\"],"
+    "\"additionalProperties\":false,\"properties\":{\"ymin\":" POSITION ",\"xmin\":" POSITION
+    ",\"ymax\":" EXTENT ",\"xmax\":" EXTENT "}}}}}");
+#undef EXTENT
+#undef POSITION
+  return TRUE;
+}
+
 gboolean
 model_stream_call (ModelRequest *request, const char *method, JsonObject *args, gboolean streaming,
-                   gboolean retain_until_reply, DexFuture *closed, GVariant **results, GError **error)
+                   gboolean retain_until_reply, DexFuture *closed,
+                   GVariant **results, GError **error)
 {
-  g_autofree char *name = g_strconcat ("aileron.Inference.", method, NULL);
+  g_autofree char *name = NULL;
   Stream stream = { .request = request, .method = method,
+                    .screenshot = model_request_get_annotation_source (request),
                     .handle = model_request_get_handle (request),
                     .session = model_request_get_session_handle (request) };
+  if (stream.screenshot && (!validate_screenshot (&stream, closed, error) || !prepare_annotation (args, error)))
+    return FALSE;
+  name = g_strconcat ("aileron.Inference.", method, NULL);
   if (g_str_equal (method, "StreamTranscribeClips"))
     stream.clip_count = json_array_get_length (json_object_get_array_member (args, "media_paths"));
   JsonNode *options = json_object_get_member (args, "options");

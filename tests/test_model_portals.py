@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
 
+import base64
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import threading
 import xml.etree.ElementTree as ET
+import zlib
 from contextlib import contextmanager
 from itertools import count
+from pathlib import Path
 
 import dbus
 import pytest
@@ -73,6 +77,9 @@ VISION_STREAMS = (
 )
 
 _session_tokens = count()
+SCREENSHOT_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+)
 
 
 @pytest.fixture
@@ -240,7 +247,7 @@ def _assert_media(daemon, contents):
 @contextmanager
 def _expect_dbus_error(name):
     with pytest.raises(dbus.exceptions.DBusException) as excinfo:
-        yield
+        yield excinfo
     assert excinfo.value.get_dbus_name() == name
 
 
@@ -350,8 +357,9 @@ class TestModelPortals:
         ],
         indirect=True,
     )
-    def test_language_image_measurement_requires_vision_entitlement(
-        self, daemon, portals, dbus_con
+    @pytest.mark.parametrize("method", ["MeasureRequest", "StreamResponse"])
+    def test_language_image_requires_vision_entitlement(
+        self, daemon, portals, dbus_con, method
     ):
         interface, session, _, _ = _create_session(
             dbus_con, LANGUAGE, "language.analyze"
@@ -359,14 +367,20 @@ class TestModelPortals:
         fd = _new_memfd("not-authorized", b"image")
         try:
             result = xdp.Request(dbus_con, interface).call(
-                "MeasureRequest",
+                method,
                 session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
-                guided=False,
-                fields=dbus.Array([], signature="(sssb)"),
-                tools=dbus.Array([], signature="(sss)"),
-                options={},
+                **(
+                    dict(
+                        guided=False,
+                        fields=dbus.Array([], signature="(sssb)"),
+                        tools=dbus.Array([], signature="(sss)"),
+                    )
+                    if method == "MeasureRequest"
+                    else {}
+                ),
+                options={"annotate": True} if method == "StreamResponse" else {},
             )
         finally:
             os.close(fd)
@@ -375,6 +389,7 @@ class TestModelPortals:
         assert result.results["error_name"] == "org.freedesktop.portal.Error.NotAllowed"
         assert not daemon.calls["EnableImageInput"]
         assert not daemon.calls["MeasureRequest"]
+        assert not daemon.calls["StreamResponse"]
         assert not daemon.media
 
     @pytest.mark.parametrize(
@@ -912,8 +927,9 @@ class TestModelPortals:
     @pytest.mark.parametrize(
         "required_templates", [{"access": {"results": {"allow": "false"}}}]
     )
+    @pytest.mark.parametrize("annotate", [False, True])
     def test_language_image_denial_precedes_media_dispatch(
-        self, daemon, portals, dbus_con, xdp_app_info
+        self, daemon, portals, dbus_con, xdp_app_info, annotate
     ):
         daemon.prompt = True
         daemon.permissions[(xdp_app_info.app_id, "language.generate")] = True
@@ -927,7 +943,7 @@ class TestModelPortals:
                 session_handle=session.handle,
                 input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
                 media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
-                options={},
+                options={"annotate": annotate},
             )
         finally:
             os.close(fd)
@@ -950,6 +966,188 @@ class TestModelPortals:
         ] == [
             ("vision.image_to_text", False),
         ]
+
+    def test_annotation_requires_boolean_option(self, daemon, portals, dbus_con):
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+        try:
+            with _expect_dbus_error(INVALID_ARGUMENT):
+                xdp.Request(dbus_con, interface).call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json="[]",
+                    media_fds=dbus.Array([], signature="h"),
+                    options={"annotate": "true"},
+                )
+            assert not daemon.calls["StreamResponse"]
+        finally:
+            _close_session(session)
+
+    def test_cancel_annotation_decoder(self, daemon, portals, dbus_con, xdg_desktop_portal, xdp_bin_path):
+        interface, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+        launcher = xdp_bin_path / "bwrap"
+        real_launcher = launcher.resolve(strict=True)
+        launcher.unlink()
+        launcher.write_text(
+            "#!/usr/bin/python3\n"
+            "import os, socket, sys\n"
+            "index = sys.argv.index('--dbus-fd') + 1\n"
+            "control = socket.socket(fileno=int(sys.argv[index]))\n"
+            "idle, peer = socket.socketpair()\n"
+            "if os.fork() == 0:\n"
+            "    idle.close()\n"
+            "    while control.recv(4096):\n"
+            "        pass\n"
+            "    os._exit(0)\n"
+            "control.close()\n"
+            "peer.close()\n"
+            "idle.set_inheritable(True)\n"
+            "sys.argv[index] = str(idle.fileno())\n"
+            f"os.execv({str(real_launcher)!r}, sys.argv)\n"
+        )
+        launcher.chmod(0o755)
+        fd = _new_memfd("screenshot", SCREENSHOT_PNG)
+        decoder = None
+
+        def decoder_started():
+            nonlocal decoder
+            children = [xdg_desktop_portal.pid]
+            while children:
+                proc = Path("/proc") / str(children.pop())
+                try:
+                    if (proc / "comm").read_text().startswith("glycin-"):
+                        decoder = os.pidfd_open(int(proc.name))
+                        return True
+                    for task in (proc / "task").iterdir():
+                        children.extend(map(int, (task / "children").read_text().split()))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            return False
+
+        def annotate(request):
+            return request.call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
+                media_fds=dbus.Array([dbus.types.UnixFd(fd)], signature="h"),
+                options={"annotate": True},
+            )
+
+        try:
+            request = xdp.Request(dbus_con, interface)
+            with _close_when(request, decoder_started):
+                assert annotate(request) is None
+            exited = select.poll()
+            exited.register(decoder, select.POLLIN)
+            assert exited.poll(5000), "Closing the request left the screenshot decoder running"
+            assert not daemon.calls["StreamResponse"]
+            launcher.unlink()
+            launcher.symlink_to(real_launcher)
+            assert annotate(xdp.Request(dbus_con, interface)).response == 0
+        finally:
+            if decoder is not None:
+                os.close(decoder)
+            os.close(fd)
+            _close_session(session)
+
+    @pytest.mark.parametrize(
+        "case", ["small", "size_limit", "too_large", "box", "truncated_png", "corrupt_pixels", "invalid_snapshot", "disabled"]
+    )
+    def test_annotated_reply(self, daemon, portals, dbus_con, case):
+        interface, session, _, _ = _create_session(
+            dbus_con, LANGUAGE, "language.analyze"
+        )
+        png = SCREENSHOT_PNG
+        if case == "corrupt_pixels":
+            png = png.replace(b"IDAT\x78\x9c", b"IDAT\x00\x00")
+        if case in ("size_limit", "too_large"):
+            size = 7 * 1024 * 1024 + (case == "too_large")
+            padding = bytes(size - len(png) - 12)
+            chunk = b"vpAg" + padding
+            png = (
+                png[:-12]
+                + len(padding).to_bytes(4, "big")
+                + chunk
+                + zlib.crc32(chunk).to_bytes(4, "big")
+                + png[-12:]
+            )
+        fd = _new_memfd("screenshot", png[:33] if case == "truncated_png" else png)
+        audio_fd = _new_memfd("audio", b"fixture")
+        parts = [
+            {"type": "input_audio", "fd_index": 1, "mime_type": "audio/wav"},
+            {"type": "input_text", "text": "Highlight the control"},
+            {"type": "input_image", "fd_index": 0, "mime_type": "Image/PnG"},
+        ]
+        if case == "box":
+            daemon.annotation_regions[0]["xmax"] = 0
+        if case == "invalid_snapshot":
+            replies = daemon.replies
+
+            def malformed_snapshot(method, params):
+                for reply in replies(method, params):
+                    if "snapshot_json" in reply.get("event", {}):
+                        reply["event"]["snapshot_json"] = "{"
+                    yield reply
+
+            daemon.replies = malformed_snapshot
+        try:
+            request = xdp.Request(dbus_con, interface)
+            with _record_signals(
+                dbus_con, LANGUAGE, ("TokenReceived", "ImageReceived")
+            ) as signals:
+                response = request.call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json=json.dumps(parts),
+                    media_fds=dbus.Array([dbus.types.UnixFd(fd), dbus.types.UnixFd(audio_fd)], signature="h"),
+                    options={"annotate": case != "disabled"},
+                )
+                assert response is not None
+                if case == "disabled":
+                    assert response.response == 0, response
+                    assert signals["TokenReceived"] and not signals["ImageReceived"]
+                    assert "response_schema" not in daemon.calls["StreamResponse"][0]["options"]
+                    return
+                if case in ("box", "too_large", "truncated_png", "corrupt_pixels", "invalid_snapshot"):
+                    assert response.response == 2
+                    assert not any(signals.values())
+                    if case == "corrupt_pixels":
+                        assert response.results["error"] == "Could not decode screenshot"
+                    if case == "invalid_snapshot":
+                        assert response.results["error"] == "Invalid annotation snapshot"
+                    if case not in ("box", "invalid_snapshot"):
+                        assert not daemon.calls["StreamResponse"]
+                    return
+                assert response.response == 0, response
+                assert _payloads(signals["TokenReceived"], request, session) == [
+                    ("Here is the highlighted control.", True)
+                ]
+                [(mime, output)] = _payloads(signals["ImageReceived"], request, session)
+                assert mime == "image/svg+xml"
+                with os.fdopen(output.take(), "rb") as image:
+                    assert (
+                        fcntl.fcntl(image, fcntl.F_GET_SEALS) & REQUIRED_SEALS
+                        == REQUIRED_SEALS
+                    )
+                    svg = ET.parse(image).getroot()
+                ns = "{http://www.w3.org/2000/svg}"
+                href = svg.find(ns + "image").attrib[
+                    "{http://www.w3.org/1999/xlink}href"
+                ]
+                assert href == "data:image/png;base64," + base64.b64encode(png).decode()
+                rect = svg.find(ns + "rect").attrib
+                assert [rect[k] for k in ("x", "y", "width", "height")] == [
+                    "100",
+                    "200",
+                    "300",
+                    "400",
+                ]
+            assert len(daemon.calls["EnableImageInput"]) == 1
+            [annotation] = daemon.calls["StreamResponse"]
+            assert json.loads(annotation["input_json"])[:-1] == parts
+        finally:
+            os.close(fd)
+            os.close(audio_fd)
+            _close_session(session)
 
     def test_mixed_media_checks_audio_after_image_consent(
         self, daemon, portals, dbus_con, xdp_app_info
@@ -1363,8 +1561,8 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal, version in ((LANGUAGE, 3), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
-            xdp.check_version(dbus_con, portal, version)
+        for portal in (LANGUAGE, SPOKEN_LANGUAGE, VISION):
+            xdp.check_version(dbus_con, portal, 1)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
         xml = portal.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")
@@ -2065,7 +2263,7 @@ class TestModelPortals:
         path.write_bytes(b"image")
         fd = os.open(path, os.O_RDONLY)
         try:
-            with _expect_dbus_error(INVALID_ARGUMENT):
+            with _expect_dbus_error(INVALID_ARGUMENT) as error:
                 xdp.Request(dbus_con, interface).call(
                     "StreamDescribe",
                     session_handle=session.handle,
@@ -2073,6 +2271,7 @@ class TestModelPortals:
                     instructions="",
                     options={},
                 )
+            assert error.value.get_dbus_message() == "Invalid file descriptor"
         finally:
             os.close(fd)
 

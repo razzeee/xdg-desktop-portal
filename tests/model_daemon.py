@@ -23,6 +23,7 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
         self.session_count = 0
         self.session_apps = {}
         self.permissions = {}
+        self.annotation_regions = [{"ymin": 200, "xmin": 100, "ymax": 600, "xmax": 400}]
 
     def replies(self, method, params):
         if method == "GetUseCaseAvailability":
@@ -64,6 +65,13 @@ class ModelDaemon(socketserver.ThreadingUnixStreamServer):
                     "measurement_kind": "exact",
                 }
             }
+        elif method == "StreamResponse" and "response_schema" in params["options"]:
+            snapshot = {
+                "answer": "Here is the highlighted control.",
+                "regions": self.annotation_regions,
+            }
+            yield {"event": {"kind": "snapshot", "snapshot_json": json.dumps(snapshot)}}
+            yield {"event": {"kind": "completed", "finish_reason": "stop"}}
         elif method == "StreamResponse":
             for kind, text in [
                 ("reasoning", "Private reasoning"),

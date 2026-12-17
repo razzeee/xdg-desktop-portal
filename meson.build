@@ -154,6 +154,7 @@ gio_unix_dep = dependency('gio-unix-2.0')
 json_glib_dep = dependency('json-glib-1.0')
 fuse3_dep = dependency('fuse3', version: '>= 3.10.0')
 gdk_pixbuf_dep = dependency('gdk-pixbuf-2.0')
+glycin_dep = dependency('glycin-2')
 gst_pbutils_dep = dependency('gstreamer-pbutils-1.0')
 geoclue_dep = dependency(
   'libgeoclue-2.0',

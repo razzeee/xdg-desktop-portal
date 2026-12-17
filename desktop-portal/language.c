@@ -351,6 +351,7 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   g_autoptr(ModelSession) session = NULL;
   g_autoptr(ModelRequest) request = NULL;
   g_autoptr(GVariant) options = NULL;
+  g_autoptr(GVariant) annotate = NULL;
   g_autoptr(GPtrArray) sealed_fds = NULL;
   g_autoptr(GError) error = NULL;
 
@@ -366,6 +367,14 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
                                       language_generation_use_cases))
     return G_DBUS_METHOD_INVOCATION_HANDLED;
 
+  annotate = g_variant_lookup_value (arg_options, "annotate", NULL);
+  if (annotate && !g_variant_is_of_type (annotate, G_VARIANT_TYPE_BOOLEAN))
+    {
+      g_dbus_method_invocation_return_error_literal (invocation, XDG_DESKTOP_PORTAL_ERROR,
+                                                     XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                                                     "Expected a boolean for annotate");
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+    }
   options = model_generation_options_from_vardict (arg_options, FALSE, &error);
   if (options == NULL)
     {
@@ -396,11 +405,18 @@ handle_language_stream_response (XdpDbusLanguage1      *object,
   json_object_set_member (args, "options", json_gvariant_serialize (options));
   model_request_set_media_paths (request, args, sealed_fds);
   json_object_set_string_member (args, "input_json", arg_input_json);
-  xdp_dbus_language1_complete_stream_response (
-    object,
-    invocation,
-    NULL,
-    model_request_get_handle (request));
+  xdp_dbus_language1_complete_stream_response (object, invocation, NULL, model_request_get_handle (request));
+  if (annotate && g_variant_get_boolean (annotate))
+    {
+      if (!sealed_fds->len)
+        {
+          g_set_error_literal (&error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_INVALID_ARGUMENT,
+                               "Annotation requires a PNG screenshot");
+          model_request_emit_error (request, error);
+          return G_DBUS_METHOD_INVOCATION_HANDLED;
+        }
+      model_request_set_annotation_media (request, sealed_fds);
+    }
   model_request_run (request, session, "StreamResponse", args);
 
   return G_DBUS_METHOD_INVOCATION_HANDLED;
@@ -778,7 +794,7 @@ language_new (XdpContext *context)
   language->context = context;
   language->sessions = model_session_store_new ();
 
-  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 3);
+  xdp_dbus_language1_set_version (XDP_DBUS_LANGUAGE1 (language), 1);
 
   return language;
 }

@@ -241,7 +241,7 @@
         A role-message array contains objects with ``role``
         (``system``, ``user``, ``assistant``, or ``tool``) and a non-empty
         ``content`` array. Content parts support ``input_text``,
-        ``output_text``, ``input_image`` and (since version 3) ``input_audio``.
+        ``output_text``, ``input_image`` and ``input_audio``.
         Audio parts reference mono 16 kHz PCM16 WAV memfds with MIME type
         ``audio/wav``. Up to eight audio parts and 30 seconds combined are
         accepted in prompt order, interleaved with text and images. Audio
@@ -255,6 +255,12 @@
         method returns a Request handle immediately. Output chunks are emitted
         as TokenReceived signals; completion, cancellation, and failures are reported through the
         :ref:`org.freedesktop.portal.Request::Response` signal.
+
+        Set the boolean ``annotate`` option to true to highlight regions of
+        one referenced PNG screenshot (at most 7 MiB and 33,554,432 pixels).
+        ImageReceived carries the annotated screenshot before the final
+        TokenReceived carries the answer. Wait for a successful Request::Response
+        before using the pair. By default no image is returned.
     -->
     <method name="StreamResponse">
       <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
@@ -266,6 +272,14 @@
       <arg type="a{sv}" name="options" direction="in"/>
       <arg type="o" name="handle" direction="out"/>
     </method>
+
+    <!-- ImageReceived: A self-contained image/svg+xml document in a sealed memfd. -->
+    <signal name="ImageReceived">
+      <arg type="o" name="handle"/>
+      <arg type="o" name="session_handle"/>
+      <arg type="s" name="mime_type"/>
+      <arg type="h" name="image_fd"/>
+    </signal>
 
     <!--
         StreamRespondGuided:
@@ -370,7 +384,7 @@
         * ``score``: an array of 2 to 10 description strings ordered from
           lowest to highest level.
 
-        Since version 2 of Language1, the successful Request::Response contains
+        A successful Request::Response contains
         ``answers_json`` (``s``), a JSON object keyed by question name.
         A choice answer contains the selected ``choice`` and per-label
         probabilities. A ``noul`` answer gives the probability of true.
@@ -413,10 +427,10 @@
         @request_handle: Request that produced this event
         @session_handle: Language session used by the request
         @token: Next text fragment, which may be empty on the terminal event
-        @done: Whether this is the terminal stream event for the request
+        @done: Whether this is the final text event for the request
 
-        Emitted in order during StreamResponse. When @done is true, no later
-        stream payload signal is emitted for @request_handle.
+        Emitted in order during StreamResponse. When @done is true, the text
+        stream has ended.
     -->
     <signal name="TokenReceived">
       <arg type="o" name="request_handle"/>
