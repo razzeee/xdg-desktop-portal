@@ -681,19 +681,22 @@ class TestModelPortals:
         daemon.release.set()
         xdp.wait_for(lambda: len(daemon.calls["StreamResponse"]) == 16)
 
-    @pytest.mark.parametrize("count, mime, success", [(2, "image/png", True), (9, "image/png", False), (1, "image/jpeg", False)])
-    def test_language_image_replies(self, daemon, portals, dbus_con, count, mime, success):
+    @pytest.mark.parametrize(
+        "count, mime, success, delivered",
+        [(2, "image/png", True, 2), (9, "image/png", False, 8), (1, "image/jpeg", False, 0)],
+    )
+    def test_language_image_replies(self, daemon, portals, dbus_con, count, mime, success, delivered):
         language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
         replies = daemon.replies
 
         def with_images(method, params):
             if method == "StreamResponse":
                 for _ in range(count):
-                    yield {"event": {
-                        "kind": "image",
+                    image = {
                         "mime_type": mime,
-                        "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
-                    }}
+                        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+                    }
+                    yield {"event": {"kind": "image", "image": image}}
             yield from replies(method, params)
 
         daemon.replies = with_images
@@ -717,7 +720,7 @@ class TestModelPortals:
                 )
                 assert not private["ImageReceived"]
                 assert response is not None and (response.response == 0) == success
-                assert len(signals["ImageReceived"]) == (min(count, 8) if mime == "image/png" else 0)
+                assert len(signals["ImageReceived"]) == delivered
                 for handle, owner, image_type, fd in signals["ImageReceived"]:
                     assert (handle, owner, image_type) == (request.handle, session.handle, mime)
                     os.close(fd.take())

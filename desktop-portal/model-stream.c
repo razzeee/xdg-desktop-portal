@@ -176,6 +176,40 @@ string_member (JsonObject *object, const char *key, const char *fallback)
 }
 
 static gboolean
+emit_reply_image (Stream     *stream,
+                  JsonNode   *node,
+                  GError    **error)
+{
+  const size_t limit = 8 * 1024 * 1024;
+  g_autoptr(GBytes) bytes = NULL;
+  g_autoptr(XdpSealedFd) image = NULL;
+  g_autofree unsigned char *data = NULL;
+  const char *mime;
+  const char *encoded;
+  size_t size;
+
+  if (!g_str_equal (stream->method, "StreamResponse") || stream->image_count >= 8 ||
+      !node || !JSON_NODE_HOLDS_OBJECT (node))
+    return invalid (error, "Unexpected response image");
+
+  mime = string_member (json_node_get_object (node), "mime_type", NULL);
+  encoded = string_member (json_node_get_object (node), "data_base64", NULL);
+  if (!mime || !encoded || strlen (encoded) > ((limit + 2) / 3) * 4)
+    return invalid (error, "Invalid response image");
+
+  data = g_base64_decode (encoded, &size);
+  if (size > limit ||
+      !((g_str_equal (mime, "image/png") && size >= 8 && memcmp (data, "\x89PNG\r\n\x1a\n", 8) == 0) ||
+        (g_str_equal (mime, "image/jpeg") && size >= 3 && memcmp (data, "\xff\xd8\xff", 3) == 0)))
+    return invalid (error, "Invalid response image format or size");
+
+  stream->image_count++;
+  bytes = g_bytes_new_take (g_steal_pointer (&data), size);
+  image = xdp_sealed_fd_new_from_bytes (bytes, error);
+  return image && model_request_emit_image (stream->request, mime, image, error);
+}
+
+static gboolean
 generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
 {
   const char *kind = string_member (event, "kind", NULL);
@@ -191,28 +225,7 @@ generation_reply (Stream *s, JsonObject *event, gboolean final, GError **error)
         emit_text (s, "TokenReceived", text, FALSE);
     }
   else if (g_str_equal (kind, "image"))
-    {
-      const char *mime = string_member (event, "mime_type", NULL);
-      const char *encoded = string_member (event, "image_base64", NULL);
-      const size_t limit = 8 * 1024 * 1024;
-      g_autoptr(GBytes) bytes = NULL;
-      g_autoptr(XdpSealedFd) image = NULL;
-      g_autofree guchar *data = NULL;
-      size_t size;
-
-      if (!g_str_equal (s->method, "StreamResponse") || ++s->image_count > 8 ||
-          !mime || !encoded || strlen (encoded) > ((limit + 2) / 3) * 4)
-        return invalid (error, "Invalid response image");
-      data = g_base64_decode (encoded, &size);
-      if (size > limit ||
-          !((g_str_equal (mime, "image/png") && size >= 8 && memcmp (data, "\x89PNG\r\n\x1a\n", 8) == 0) ||
-            (g_str_equal (mime, "image/jpeg") && size >= 3 && memcmp (data, "\xff\xd8\xff", 3) == 0)))
-        return invalid (error, "Invalid response image format or size");
-
-      bytes = g_bytes_new_take (g_steal_pointer (&data), size);
-      image = xdp_sealed_fd_new_from_bytes (bytes, error);
-      return image && model_request_emit_image (s->request, mime, image, error);
-    }
+    return emit_reply_image (s, json_object_get_member (event, "image"), error);
   else if (g_str_equal (kind, "reasoning"))
     {
       if (s->include_reasoning)
