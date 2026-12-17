@@ -907,17 +907,18 @@ model_request_is_exported (ModelRequest *request)
            G_DBUS_INTERFACE_SKELETON (request->request)) != NULL;
 }
 
-gboolean
-model_request_emit_image (ModelRequest *request,
-                          const char   *mime_type,
-                          XdpSealedFd  *image,
-                          GError      **error)
+static gboolean
+send_request_signal (ModelRequest *request,
+                     const char   *signal_name,
+                     GVariant     *parameters,
+                     GUnixFDList  *fds,
+                     GError      **error)
 {
-  g_autoptr(GUnixFDList) fds = NULL;
+  g_autoptr(GVariant) owned_parameters = NULL;
   g_autoptr(GDBusMessage) message = NULL;
   GDBusConnection *connection;
-  int index;
 
+  owned_parameters = g_variant_ref_sink (parameters);
   connection = g_dbus_interface_skeleton_get_connection (request->portal);
   if (!connection || request->closed_seen || !model_request_is_exported (request))
     {
@@ -925,19 +926,34 @@ model_request_emit_image (ModelRequest *request,
       return FALSE;
     }
 
+  message = g_dbus_message_new_signal (DESKTOP_DBUS_PATH,
+                                       g_dbus_interface_skeleton_get_info (request->portal)->name,
+                                       signal_name);
+  g_dbus_message_set_destination (message, xdp_app_info_get_sender (request->app_info));
+  g_dbus_message_set_body (message, owned_parameters);
+  if (fds)
+    g_dbus_message_set_unix_fd_list (message, fds);
+  return g_dbus_connection_send_message (connection, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, error);
+}
+
+gboolean
+model_request_emit_image (ModelRequest *request,
+                          const char   *mime_type,
+                          XdpSealedFd  *image,
+                          GError      **error)
+{
+  g_autoptr(GUnixFDList) fds = NULL;
+  int index;
+
   fds = g_unix_fd_list_new ();
   index = g_unix_fd_list_append (fds, xdp_sealed_fd_get_fd (image), error);
   if (index < 0)
     return FALSE;
 
-  message = g_dbus_message_new_signal (DESKTOP_DBUS_PATH,
-                                       g_dbus_interface_skeleton_get_info (request->portal)->name,
-                                       "ImageReceived");
-  g_dbus_message_set_destination (message, xdp_app_info_get_sender (request->app_info));
-  g_dbus_message_set_body (message, g_variant_new ("(oosh)", model_request_get_handle (request),
-                                                  request->session_handle, mime_type, index));
-  g_dbus_message_set_unix_fd_list (message, fds);
-  return g_dbus_connection_send_message (connection, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, error);
+  return send_request_signal (request, "ImageReceived",
+                              g_variant_new ("(oosh)", model_request_get_handle (request),
+                                             request->session_handle, mime_type, index),
+                              fds, error);
 }
 
 void
@@ -945,25 +961,7 @@ model_request_emit_signal (ModelRequest *request,
                            const char   *signal_name,
                            GVariant     *parameters)
 {
-  g_autoptr(GVariant) owned_parameters = g_variant_ref_sink (parameters);
-  GDBusConnection *connection;
-  const char *interface_name;
-
-  if (request->closed_seen || !model_request_is_exported (request))
-    return;
-
-  connection = g_dbus_interface_skeleton_get_connection (request->portal);
-  if (connection == NULL)
-    return;
-
-  interface_name = g_dbus_interface_skeleton_get_info (request->portal)->name;
-  g_dbus_connection_emit_signal (connection,
-                                 xdp_app_info_get_sender (request->app_info),
-                                 DESKTOP_DBUS_PATH,
-                                 interface_name,
-                                 signal_name,
-                                 owned_parameters,
-                                 NULL);
+  send_request_signal (request, signal_name, parameters, NULL, NULL);
 }
 
 gboolean

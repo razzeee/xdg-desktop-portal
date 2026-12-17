@@ -255,8 +255,8 @@
         method returns a Request handle immediately. Output chunks are emitted
         as TokenReceived signals, optionally interleaved with ImageReceived
         signals since version 4. Append both in arrival order for the same
-        request and session. The last event is always a TokenReceived with
-        ``done`` set to true, even for an image-only answer. Completion,
+        request and session. A successful stream ends with TokenReceived
+        and ``done`` set to true, even for an image-only answer. Completion,
         cancellation, and failures are reported through the
         :ref:`org.freedesktop.portal.Request::Response` signal.
     -->
