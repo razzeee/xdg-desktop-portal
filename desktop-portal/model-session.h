@@ -94,6 +94,11 @@ void model_request_emit_signal (ModelRequest *request,
                                 const char   *signal_name,
                                 GVariant     *parameters);
 
+gboolean model_request_emit_image (ModelRequest *request,
+                                   const char   *mime_type,
+                                   XdpSealedFd  *image,
+                                   GError      **error);
+
 gboolean model_request_flush (ModelRequest *request, GError **error);
 
 GVariant *model_generation_options_from_vardict (GVariant *options,

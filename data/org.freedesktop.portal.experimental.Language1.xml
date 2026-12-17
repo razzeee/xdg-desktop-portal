@@ -253,7 +253,11 @@
         and measurement. Media parts
         reference @media_fds by ``fd_index`` and include ``mime_type``. The
         method returns a Request handle immediately. Output chunks are emitted
-        as TokenReceived signals; completion, cancellation, and failures are reported through the
+        as TokenReceived signals, optionally interleaved with ImageReceived
+        signals since version 4. Append both in arrival order for the same
+        request and session. The last event is always a TokenReceived with
+        ``done`` set to true, even for an image-only answer. Completion,
+        cancellation, and failures are reported through the
         :ref:`org.freedesktop.portal.Request::Response` signal.
     -->
     <method name="StreamResponse">
@@ -266,6 +270,26 @@
       <arg type="a{sv}" name="options" direction="in"/>
       <arg type="o" name="handle" direction="out"/>
     </method>
+
+    <!--
+        ImageReceived:
+        @request_handle: Request that produced this event
+        @session_handle: Language session used by the request
+        @mime_type: ``image/png`` or ``image/jpeg``
+        @image_fd: Sealed memfd containing one encoded image
+
+        Insert the image at this position in the answer. StreamResponse
+        can return up to eight images of at most 8 MiB each, including
+        consecutive images. No input image is required.
+
+        Since: 4
+    -->
+    <signal name="ImageReceived">
+      <arg type="o" name="request_handle"/>
+      <arg type="o" name="session_handle"/>
+      <arg type="s" name="mime_type"/>
+      <arg type="h" name="image_fd"/>
+    </signal>
 
     <!--
         StreamRespondGuided:

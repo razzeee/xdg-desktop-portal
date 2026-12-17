@@ -907,6 +907,39 @@ model_request_is_exported (ModelRequest *request)
            G_DBUS_INTERFACE_SKELETON (request->request)) != NULL;
 }
 
+gboolean
+model_request_emit_image (ModelRequest *request,
+                          const char   *mime_type,
+                          XdpSealedFd  *image,
+                          GError      **error)
+{
+  g_autoptr(GUnixFDList) fds = NULL;
+  g_autoptr(GDBusMessage) message = NULL;
+  GDBusConnection *connection;
+  int index;
+
+  connection = g_dbus_interface_skeleton_get_connection (request->portal);
+  if (!connection || request->closed_seen || !model_request_is_exported (request))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Request closed");
+      return FALSE;
+    }
+
+  fds = g_unix_fd_list_new ();
+  index = g_unix_fd_list_append (fds, xdp_sealed_fd_get_fd (image), error);
+  if (index < 0)
+    return FALSE;
+
+  message = g_dbus_message_new_signal (DESKTOP_DBUS_PATH,
+                                       g_dbus_interface_skeleton_get_info (request->portal)->name,
+                                       "ImageReceived");
+  g_dbus_message_set_destination (message, xdp_app_info_get_sender (request->app_info));
+  g_dbus_message_set_body (message, g_variant_new ("(oosh)", model_request_get_handle (request),
+                                                  request->session_handle, mime_type, index));
+  g_dbus_message_set_unix_fd_list (message, fds);
+  return g_dbus_connection_send_message (connection, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, error);
+}
+
 void
 model_request_emit_signal (ModelRequest *request,
                            const char   *signal_name,

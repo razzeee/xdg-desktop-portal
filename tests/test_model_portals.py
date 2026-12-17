@@ -681,6 +681,50 @@ class TestModelPortals:
         daemon.release.set()
         xdp.wait_for(lambda: len(daemon.calls["StreamResponse"]) == 16)
 
+    @pytest.mark.parametrize("count, mime, success", [(2, "image/png", True), (9, "image/png", False), (1, "image/jpeg", False)])
+    def test_language_image_replies(self, daemon, portals, dbus_con, count, mime, success):
+        language, session, _, _ = _create_session(dbus_con, LANGUAGE, "language.analyze")
+        replies = daemon.replies
+
+        def with_images(method, params):
+            if method == "StreamResponse":
+                for _ in range(count):
+                    yield {"event": {
+                        "kind": "image",
+                        "mime_type": mime,
+                        "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+                    }}
+            yield from replies(method, params)
+
+        daemon.replies = with_images
+        other = _new_bus()
+        other.set_exit_on_disconnect(False)
+        try:
+            with (
+                _record_signals(dbus_con, LANGUAGE, ("ImageReceived",)) as signals,
+                _record_signals(other, LANGUAGE, ("ImageReceived",)) as private,
+            ):
+                request = xdp.Request(dbus_con, language)
+                response = request.call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json="[]",
+                    media_fds=dbus.Array([], signature="h"),
+                    options={},
+                )
+                other.get_object(BUS_NAME, DESKTOP_PATH).Ping(
+                    dbus_interface="org.freedesktop.DBus.Peer"
+                )
+                assert not private["ImageReceived"]
+                assert response is not None and (response.response == 0) == success
+                assert len(signals["ImageReceived"]) == (min(count, 8) if mime == "image/png" else 0)
+                for handle, owner, image_type, fd in signals["ImageReceived"]:
+                    assert (handle, owner, image_type) == (request.handle, session.handle, mime)
+                    os.close(fd.take())
+        finally:
+            other.close()
+            _close_session(session)
+
     @pytest.mark.parametrize("field", ["kind", "finish_reason"])
     def test_invalid_generation_field(self, daemon, portals, dbus_con, field):
         language, session, _, _ = _create_session(
@@ -1363,7 +1407,7 @@ class TestModelPortals:
         _close_session(session)
 
     def test_versions_and_depth_introspection(self, daemon, portals, dbus_con):
-        for portal, version in ((LANGUAGE, 3), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
+        for portal, version in ((LANGUAGE, 4), (SPOKEN_LANGUAGE, 2), (VISION, 1)):
             xdp.check_version(dbus_con, portal, version)
 
         portal = xdp.get_xdp_dbus_object(dbus_con)
